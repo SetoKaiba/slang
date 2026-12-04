@@ -274,6 +274,51 @@ struct BitCastLoweringContext
             return;
         }
 
+        // WGSL natively supports bitcast between same-element-count 32-bit numeric vectors
+        // (e.g. vec4<u32> <-> vec4<f32>), and WGSL BDA pointers emit as u32 or vec2<u32>.
+        if (targetProgram->getTargetReq() && isWGPUTarget(targetProgram->getTargetReq()))
+        {
+            if (auto fromVec = as<IRVectorType>(fromType))
+            {
+                if (auto toVec = as<IRVectorType>(toType))
+                {
+                    if (fromTypeSize.size == toTypeSize.size &&
+                        getIRVectorElementSize(fromType) == getIRVectorElementSize(toType))
+                    {
+                        auto fromElem = as<IRBasicType>(fromVec->getElementType());
+                        auto toElem = as<IRBasicType>(toVec->getElementType());
+                        auto isWgsl32 = [](IRBasicType* bt)
+                        {
+                            if (!bt)
+                                return false;
+                            auto base = bt->getBaseType();
+                            return base == BaseType::Float || base == BaseType::Int ||
+                                   base == BaseType::UInt;
+                        };
+                        if (isWgsl32(fromElem) && isWgsl32(toElem))
+                            return;
+                    }
+                }
+            }
+            if (targetProgram->getOptionSet().getBoolOption(
+                    CompilerOptionName::WGSLBdaResourceTable))
+            {
+                auto isRawPtr = [](IRType* t)
+                {
+                    if (!t)
+                        return false;
+                    if (t->getOp() == kIROp_RawPointerType)
+                        return true;
+                    if (auto p = as<IRPtrTypeBase>(t))
+                        return isUserPointerType(p) ||
+                               p->getAddressSpace() == AddressSpace::UserPointer;
+                    return false;
+                };
+                if (isRawPtr(fromType) && isRawPtr(toType))
+                    return;
+            }
+        }
+
         // Skip lowering bitcasts that can be directly handled by SPIR-V OpBitcast
         // The SPIR-V spec requires that OpBitcast's operand and result have the same size and
         // different types

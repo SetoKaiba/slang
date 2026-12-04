@@ -301,6 +301,149 @@ void WGSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
     }
 }
 
+static bool _isWGSLBdaResourceTableEnabled(WGSLSourceEmitter* emitter)
+{
+    if (auto targetProgram = emitter->getTargetProgram())
+    {
+        return targetProgram->getOptionSet().getBoolOption(
+            CompilerOptionName::WGSLBdaResourceTable);
+    }
+    return false;
+}
+
+static bool _isWGSLBdaVec2Pointer(WGSLSourceEmitter* emitter)
+{
+    return _isWGSLBdaResourceTableEnabled(emitter) &&
+           getPointerSize(emitter->getTargetReq()) == sizeof(uint64_t);
+}
+
+static bool _isWGSLRawPointerType(IRType* type)
+{
+    if (!type)
+        return false;
+    if (type->getOp() == kIROp_RawPointerType)
+        return true;
+    if (auto ptrType = as<IRPtrTypeBase>(type))
+    {
+        return isUserPointerType(ptrType) ||
+               ptrType->getAddressSpace() == AddressSpace::UserPointer;
+    }
+    return false;
+}
+
+static bool _isWGSLResourceTableStorageBuffer(WGSLSourceEmitter* emitter, IRInst* inst)
+{
+    if (!inst || !_isWGSLBdaResourceTableEnabled(emitter))
+        return false;
+    if (as<IRGlobalParam>(inst) || as<IRGlobalVar>(inst))
+        return false;
+    auto type = inst->getDataType();
+    if (!type)
+        return false;
+    return type->getOp() == kIROp_HLSLByteAddressBufferType ||
+           type->getOp() == kIROp_HLSLRWByteAddressBufferType;
+}
+
+static uint32_t getWGSLNaturalAlignment(IRType* type, bool isVec2Ptr = false)
+{
+    if (!type)
+        return 4;
+
+    while (true)
+    {
+        if (auto attr = as<IRAttributedType>(type))
+            type = attr->getBaseType();
+        else if (auto rate = as<IRRateQualifiedType>(type))
+            type = rate->getValueType();
+        else
+            break;
+    }
+
+    switch (type->getOp())
+    {
+    case kIROp_HalfType:
+        return 2;
+
+    case kIROp_FloatType:
+    case kIROp_IntType:
+    case kIROp_UIntType:
+    case kIROp_BoolType:
+    case kIROp_IntPtrType:
+    case kIROp_UIntPtrType:
+        return 4;
+
+    case kIROp_RawPointerType:
+        return isVec2Ptr ? 8 : 4;
+
+    case kIROp_Int64Type:
+    case kIROp_UInt64Type:
+        return 8;
+
+    case kIROp_PtrType:
+    case kIROp_BorrowInOutParamType:
+    case kIROp_OutParamType:
+    case kIROp_RefParamType:
+    case kIROp_BorrowInParamType:
+        return (isVec2Ptr && _isWGSLRawPointerType(type)) ? 8 : 4;
+
+    case kIROp_VectorType:
+        {
+            auto vecType = as<IRVectorType>(type);
+            uint32_t elemAlign = getWGSLNaturalAlignment(vecType->getElementType(), isVec2Ptr);
+            IRIntegerValue count = 4;
+            if (auto countLit = as<IRIntLit>(vecType->getElementCount()))
+                count = countLit->getValue();
+            if (count == 2)
+                return elemAlign * 2;
+            else
+                return elemAlign * 4; // vec3 and vec4 both require 4 * elemAlign (16 for 32-bit types)
+        }
+
+    case kIROp_MatrixType:
+        {
+            auto matType = as<IRMatrixType>(type);
+            uint32_t elemAlign = getWGSLNaturalAlignment(matType->getElementType(), isVec2Ptr);
+            // In WGSL (§14.4.1), AlignOf(matCxR) = AlignOf(vecR).
+            // WGSLSourceEmitter maps Slang matrices such that rowCountWGSL = matType->getColumnCount().
+            IRIntegerValue rowCountWGSL = 4;
+            if (auto colLit = as<IRIntLit>(matType->getColumnCount()))
+                rowCountWGSL = colLit->getValue();
+            if (rowCountWGSL == 2)
+                return elemAlign * 2;
+            else
+                return elemAlign * 4; // matCx3 and matCx4 both require 16 bytes for 32-bit types
+        }
+
+    case kIROp_ArrayType:
+    case kIROp_UnsizedArrayType:
+        {
+            auto arrType = as<IRArrayTypeBase>(type);
+            return getWGSLNaturalAlignment(arrType->getElementType(), isVec2Ptr);
+        }
+
+    case kIROp_StructType:
+        {
+            auto structType = as<IRStructType>(type);
+            uint32_t maxAlign = 4;
+            if (auto decor = structType->findDecoration<IRSizeAndAlignmentDecoration>())
+            {
+                if (decor->getAlignment() > 0 && decor->getAlignment() <= UINT32_MAX)
+                    maxAlign = (uint32_t)decor->getAlignment();
+            }
+            for (auto f : structType->getFields())
+            {
+                uint32_t fAlign = getWGSLNaturalAlignment(f->getFieldType(), isVec2Ptr);
+                if (fAlign > maxAlign)
+                    maxAlign = fAlign;
+            }
+            return maxAlign;
+        }
+
+    default:
+        return 4;
+    }
+}
+
 void WGSLSourceEmitter::emitStructFieldAttributes(
     IRStructType* structType,
     IRStructField* field,
@@ -334,6 +477,14 @@ void WGSLSourceEmitter::emitStructFieldAttributes(
     uint32_t fieldAlignment = 1U;
     while (((fieldAlignment & (structAlignment | fieldOffset)) == 0U))
         fieldAlignment = fieldAlignment << 1U;
+
+    // WGSL specification §6.4 (and §12.1 / §14.4.2): Any @align(A) attribute on a struct
+    // member of type T must satisfy: A is a power of 2, and A is a multiple of AlignOf(T).
+    // Specifically, A must never be smaller than the member type's natural WGSL alignment.
+    const uint32_t naturalAlignment =
+        getWGSLNaturalAlignment(field->getFieldType(), _isWGSLBdaVec2Pointer(this));
+    if (fieldAlignment < naturalAlignment)
+        fieldAlignment = naturalAlignment;
 
     m_writer->emit("@align(");
     m_writer->emit(fieldAlignment);
@@ -502,9 +653,31 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
         break;
 
     case kIROp_HLSLByteAddressBufferType:
+        {
+            if (m_emittingResourceTableStorageBufferDecl)
+            {
+                m_emittingResourceTableStorageBufferDecl = false;
+                _requireExtension(toSlice("chromium_experimental_resource_table"));
+                m_writer->emit("storage_buffer<read>");
+            }
+            else
+            {
+                m_writer->emit("array<u32>");
+            }
+        }
+        break;
     case kIROp_HLSLRWByteAddressBufferType:
         {
-            m_writer->emit("array<u32>");
+            if (m_emittingResourceTableStorageBufferDecl)
+            {
+                m_emittingResourceTableStorageBufferDecl = false;
+                _requireExtension(toSlice("chromium_experimental_resource_table"));
+                m_writer->emit("storage_buffer<read_write>");
+            }
+            else
+            {
+                m_writer->emit("array<u32>");
+            }
         }
         break;
 
@@ -549,9 +722,6 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
     case kIROp_UIntType:
         m_writer->emit("u32");
         break;
-    case kIROp_UInt64Type:
-        m_writer->emit("u64");
-        return;
     case kIROp_Int16Type:
         diagnoseOnce(Diagnostics::Int16NotSupportedInWgsl{.typeName = "int16_t"});
         return;
@@ -559,11 +729,22 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
         diagnoseOnce(Diagnostics::Int16NotSupportedInWgsl{.typeName = "uint16_t"});
         return;
     case kIROp_Int64Type:
-    case kIROp_IntPtrType:
         m_writer->emit("i64");
         return;
-    case kIROp_UIntPtrType:
+    case kIROp_UInt64Type:
         m_writer->emit("u64");
+        return;
+    case kIROp_IntPtrType:
+        if (getPointerSize(getTargetReq()) == sizeof(uint64_t))
+            m_writer->emit("i64");
+        else
+            m_writer->emit("i32");
+        return;
+    case kIROp_UIntPtrType:
+        if (getPointerSize(getTargetReq()) == sizeof(uint64_t))
+            m_writer->emit("u64");
+        else
+            m_writer->emit("u32");
         return;
     case kIROp_StructType:
         m_writer->emit(getName(type));
@@ -599,6 +780,14 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
             return;
         }
 
+    case kIROp_RawPointerType:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            m_writer->emit(_isWGSLBdaVec2Pointer(this) ? "vec2<u32>" : "u32");
+            return;
+        }
+        break;
+
     case kIROp_PtrType:
     case kIROp_BorrowInOutParamType:
     case kIROp_OutParamType:
@@ -606,6 +795,12 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
     case kIROp_BorrowInParamType:
         {
             auto ptrType = cast<IRPtrTypeBase>(type);
+            if (_isWGSLBdaResourceTableEnabled(this) &&
+                (isUserPointerType(ptrType) || ptrType->getAddressSpace() == AddressSpace::UserPointer))
+            {
+                m_writer->emit(_isWGSLBdaVec2Pointer(this) ? "vec2<u32>" : "u32");
+                return;
+            }
             m_writer->emit("ptr<");
             emit((AddressSpace)ptrType->getAddressSpace());
             m_writer->emit(", ");
@@ -830,6 +1025,13 @@ static bool isStaticConst(IRInst* inst)
 
 void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
 {
+    if (_isWGSLResourceTableStorageBuffer(this, varDecl))
+    {
+        m_writer->emit("let");
+        m_emittingResourceTableStorageBufferDecl = true;
+        return;
+    }
+
     // A module-scope `static const` array is emitted as `var<private>`, not `const`: a WGSL
     // `const` value of array type may only be indexed by a const-expression, so a constant array
     // indexed by a runtime value (e.g. `positions[SV_VertexID]`) is rejected by the validator. A
@@ -1044,7 +1246,11 @@ void WGSLSourceEmitter::emitDeclaratorImpl(DeclaratorInfo* declarator)
 
 void WGSLSourceEmitter::emitOperandImpl(IRInst* operand, EmitOpInfo const& outerPrec)
 {
-    if (operand->getOp() == kIROp_Param && as<IRPtrTypeBase>(operand->getDataType()))
+    auto ptrType = as<IRPtrTypeBase>(operand->getDataType());
+    if (operand->getOp() == kIROp_Param && ptrType &&
+        !isUserPointerType(ptrType) &&
+        ptrType->getAddressSpace() != AddressSpace::UserPointer &&
+        ptrType->getAddressSpace() != AddressSpace::Generic)
     {
         // If we are emitting a reference to a pointer typed operand, then
         // we should dereference it now since we want to treat all the remaining
@@ -1425,7 +1631,10 @@ bool WGSLSourceEmitter::tryEmitInstStmtImpl(IRInst* inst)
 
 void WGSLSourceEmitter::emitCallArg(IRInst* inst)
 {
-    if (as<IRPointerLikeType>(inst->getDataType()) || as<IRPtrTypeBase>(inst->getDataType()))
+    auto ptrType = as<IRPtrTypeBase>(inst->getDataType());
+    bool isBdaPointer = _isWGSLBdaResourceTableEnabled(this) && _isWGSLRawPointerType(inst->getDataType());
+
+    if ((as<IRPointerLikeType>(inst->getDataType()) || ptrType) && !isBdaPointer)
     {
         // If we are calling a function with a pointer-typed argument, we need to
         // explicitly prefix the argument with `&` to pass a pointer.
@@ -1442,6 +1651,9 @@ void WGSLSourceEmitter::emitCallArg(IRInst* inst)
 
 bool WGSLSourceEmitter::shouldFoldInstIntoUseSites(IRInst* inst)
 {
+    if (_isWGSLResourceTableStorageBuffer(this, inst))
+        return false;
+
     bool result = CLikeSourceEmitter::shouldFoldInstIntoUseSites(inst);
     if (result)
     {
@@ -1473,6 +1685,183 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     switch (inst->getOp())
     {
+    case kIROp_PtrLit:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            auto ptrLit = as<IRPtrLit>(inst);
+            uint64_t val =
+                (ptrLit && ptrLit->getValue()) ? (uint64_t)(uintptr_t)ptrLit->getValue() : 0ULL;
+            if (_isWGSLBdaVec2Pointer(this))
+            {
+                m_writer->emit("vec2<u32>(");
+                m_writer->emit(UInt((uint32_t)(val & 0xFFFFFFFFu)));
+                m_writer->emit("u, ");
+                m_writer->emit(UInt((uint32_t)(val >> 32)));
+                m_writer->emit("u)");
+            }
+            else if (val != 0)
+            {
+                m_writer->emit(UInt((uint32_t)val));
+                m_writer->emit("u");
+            }
+            else
+            {
+                m_writer->emit("0u");
+            }
+            return true;
+        }
+        break;
+
+    case kIROp_CastIntToPtr:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            auto op0 = inst->getOperand(0);
+            if (_isWGSLBdaVec2Pointer(this))
+            {
+                if (as<IRVectorType>(op0->getDataType()))
+                {
+                    emitOperand(op0, outerPrec);
+                    return true;
+                }
+                if (auto intLit = as<IRIntLit>(op0))
+                {
+                    uint64_t val = (uint64_t)intLit->getValue();
+                    m_writer->emit("vec2<u32>(");
+                    m_writer->emit(UInt((uint32_t)(val & 0xFFFFFFFFu)));
+                    m_writer->emit("u, ");
+                    m_writer->emit(UInt((uint32_t)(val >> 32)));
+                    m_writer->emit("u)");
+                    return true;
+                }
+                while (auto intCast = as<IRIntCast>(op0))
+                    op0 = intCast->getOperand(0);
+                if (as<IRVectorType>(op0->getDataType()))
+                {
+                    emitOperand(op0, outerPrec);
+                    return true;
+                }
+                if (op0->getOp() == kIROp_CastPtrToInt &&
+                    _isWGSLRawPointerType(op0->getOperand(0)->getDataType()))
+                {
+                    emitOperand(op0->getOperand(0), outerPrec);
+                    return true;
+                }
+                m_writer->emit("vec2<u32>(u32(");
+                emitOperand(op0, getInfo(EmitOp::General));
+                m_writer->emit("), 0u)");
+                return true;
+            }
+            while (auto intCast = as<IRIntCast>(op0))
+                op0 = intCast->getOperand(0);
+            if (op0->getOp() == kIROp_MakeVectorFromScalar)
+                op0 = op0->getOperand(0);
+
+            m_writer->emit("u32(");
+            emitOperand(op0, getInfo(EmitOp::General));
+            m_writer->emit(")");
+            return true;
+        }
+        break;
+
+    case kIROp_CastPtrToInt:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            if (_isWGSLBdaVec2Pointer(this))
+            {
+                if (as<IRVectorType>(inst->getDataType()))
+                {
+                    emitOperand(inst->getOperand(0), outerPrec);
+                    return true;
+                }
+                if (inst->getDataType()->getOp() == kIROp_IntType)
+                {
+                    m_writer->emit("i32((");
+                    emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+                    m_writer->emit(").x)");
+                    return true;
+                }
+                m_writer->emit("((");
+                emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+                m_writer->emit(").x)");
+                return true;
+            }
+            emitOperand(inst->getOperand(0), outerPrec);
+            return true;
+        }
+        break;
+
+    case kIROp_PtrCast:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            emitOperand(inst->getOperand(0), outerPrec);
+            return true;
+        }
+        break;
+
+    case kIROp_CastPtrToBool:
+        if (_isWGSLBdaResourceTableEnabled(this))
+        {
+            if (_isWGSLBdaVec2Pointer(this))
+            {
+                m_writer->emit("any((");
+                emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+                m_writer->emit(") != vec2<u32>(0u, 0u))");
+            }
+            else
+            {
+                m_writer->emit("((");
+                emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+                m_writer->emit(") != 0u)");
+            }
+            return true;
+        }
+        break;
+
+    case kIROp_Eql:
+    case kIROp_Neq:
+    case kIROp_Less:
+    case kIROp_Leq:
+    case kIROp_Greater:
+    case kIROp_Geq:
+        if (_isWGSLBdaVec2Pointer(this) &&
+            _isWGSLRawPointerType(inst->getOperand(0)->getDataType()))
+        {
+            auto op = inst->getOp();
+            if (op == kIROp_Eql || op == kIROp_Neq)
+            {
+                m_writer->emit(op == kIROp_Eql ? "all((" : "any((");
+                emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+                m_writer->emit(op == kIROp_Eql ? ") == (" : ") != (");
+                emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+                m_writer->emit("))");
+                return true;
+            }
+            const char* hiCmp = (op == kIROp_Less || op == kIROp_Leq) ? " < " : " > ";
+            const char* loCmp = (op == kIROp_Less)    ? " < "
+                                : (op == kIROp_Leq)   ? " <= "
+                                : (op == kIROp_Greater) ? " > "
+                                                        : " >= ";
+            m_writer->emit("((((");
+            emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+            m_writer->emit(").y)");
+            m_writer->emit(hiCmp);
+            m_writer->emit("((");
+            emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+            m_writer->emit(").y)) || ((((");
+            emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+            m_writer->emit(").y) == ((");
+            emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+            m_writer->emit(").y)) && (((");
+            emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+            m_writer->emit(").x)");
+            m_writer->emit(loCmp);
+            m_writer->emit("((");
+            emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+            m_writer->emit(").x))))");
+            return true;
+        }
+        break;
+
     case kIROp_MakeVectorFromScalar:
         {
             // In WGSL this is done by calling the vec* overloads listed in [1]
@@ -1543,6 +1932,13 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     case kIROp_BitCast:
         {
+            if (_isWGSLBdaResourceTableEnabled(this) &&
+                _isWGSLRawPointerType(inst->getDataType()) &&
+                _isWGSLRawPointerType(inst->getOperand(0)->getDataType()))
+            {
+                emitOperand(inst->getOperand(0), outerPrec);
+                return true;
+            }
             // In WGSL there is a built-in bitcast function!
             // https://www.w3.org/TR/WGSL/#bitcast-builtin
             m_writer->emit("bitcast");
@@ -1676,9 +2072,30 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     case kIROp_ByteAddressBufferLoad:
         {
+            auto base = inst->getOperand(0);
+            if (_isWGSLResourceTableStorageBuffer(this, base))
+            {
+                _requireExtension(toSlice("chromium_experimental_resource_table"));
+                const char* fnName = "bufferLoad";
+                if (auto vecType = as<IRVectorType>(inst->getDataType()))
+                {
+                    auto count = getIntVal(vecType->getElementCount());
+                    if (count == 2)
+                        fnName = "bufferLoad2";
+                    else if (count == 4)
+                        fnName = "bufferLoad4";
+                }
+                m_writer->emit(fnName);
+                m_writer->emit("(");
+                emitOperand(base, getInfo(EmitOp::General));
+                m_writer->emit(", ");
+                emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+                m_writer->emit(")");
+                return true;
+            }
             // Indices in Slang code count bytes, but in WASM they count u32's since
             // byte address buffers translate to array<u32> in WASM, so divide by 4.
-            emitOperand(inst->getOperand(0), getInfo(EmitOp::General));
+            emitOperand(base, getInfo(EmitOp::General));
             m_writer->emit("[(");
             emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
             m_writer->emit(")/4]");
@@ -1688,14 +2105,37 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     case kIROp_ByteAddressBufferStore:
         {
+            auto base = inst->getOperand(0);
+            auto val = inst->getOperand(inst->getOperandCount() - 1);
+            if (_isWGSLResourceTableStorageBuffer(this, base))
+            {
+                _requireExtension(toSlice("chromium_experimental_resource_table"));
+                const char* fnName = "bufferStore";
+                if (auto vecType = as<IRVectorType>(val->getDataType()))
+                {
+                    auto count = getIntVal(vecType->getElementCount());
+                    if (count == 2)
+                        fnName = "bufferStore2";
+                    else if (count == 4)
+                        fnName = "bufferStore4";
+                }
+                m_writer->emit(fnName);
+                m_writer->emit("(");
+                emitOperand(base, getInfo(EmitOp::General));
+                m_writer->emit(", ");
+                emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
+                m_writer->emit(", ");
+                emitOperand(val, getInfo(EmitOp::General));
+                m_writer->emit(")");
+                return true;
+            }
             // Indices in Slang code count bytes, but in WASM they count u32's since
             // byte address buffers translate to array<u32> in WASM, so divide by 4.
-            auto base = inst->getOperand(0);
             emitOperand(base, EmitOpInfo());
             m_writer->emit("[(");
             emitOperand(inst->getOperand(1), getInfo(EmitOp::General));
             m_writer->emit(")/4] = ");
-            emitOperand(inst->getOperand(inst->getOperandCount() - 1), getInfo(EmitOp::General));
+            emitOperand(val, getInfo(EmitOp::General));
             return true;
         }
         break;
@@ -1822,7 +2262,38 @@ void WGSLSourceEmitter::emitFrontMatterImpl(TargetRequest* /* targetReq */)
 
     StringBuilder builder;
     m_extensionTracker->appendExtensionRequireLinesForWGSL(builder);
-    m_writer->emit(builder.getUnownedSlice());
+    String extLines = builder.produceString();
+    if (extLines.getLength() > 0)
+    {
+        // Avoid emitting a duplicate `enable chromium_experimental_resource_table;` when a
+        // shader prelude (e.g. NoGraphicsAPI's shader.slang) already provides it.
+        const UnownedStringSlice rtEnable = toSlice("enable chromium_experimental_resource_table;");
+        bool hasRtEnableInPrelude = false;
+        for (auto prelude : m_requiredPreludes)
+        {
+            if (prelude->getStringSlice().indexOf(rtEnable) != -1)
+            {
+                hasRtEnableInPrelude = true;
+                break;
+            }
+        }
+        if (hasRtEnableInPrelude)
+        {
+            List<UnownedStringSlice> lines;
+            StringUtil::split(extLines.getUnownedSlice(), '\n', lines);
+            for (auto line : lines)
+            {
+                if (line.getLength() == 0)
+                    continue;
+                if (line.trim() == rtEnable)
+                    continue;
+                m_writer->emit(line);
+                m_writer->emit("\n");
+            }
+            return;
+        }
+    }
+    m_writer->emit(extLines.getUnownedSlice());
 }
 
 void WGSLSourceEmitter::emitIntrinsicCallExprImpl(

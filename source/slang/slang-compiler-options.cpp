@@ -335,6 +335,7 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::MatrixLayoutColumn:
         case CompilerOptionName::VulkanInvertY:
         case CompilerOptionName::VulkanUseDxPositionW:
+        case CompilerOptionName::WGSLBdaResourceTable:
         case CompilerOptionName::VulkanUseEntryPointName:
         case CompilerOptionName::VulkanUseGLLayout:
         case CompilerOptionName::VulkanEmitReflection:

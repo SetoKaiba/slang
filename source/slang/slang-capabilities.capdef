@@ -305,6 +305,10 @@ alias cpp_cuda_metal_spirv = cpp | cuda | metal | spirv;
 /// [Compound]
 alias cpp_cuda_metal_spirv_llvm = cpp | cuda | metal | spirv | llvm;
 
+/// Target capabilities supporting address-of operator
+/// [Compound]
+alias address_of_targets = cpp | cuda | metal | spirv | llvm | wgsl;
+
 /// CUDA and SPIRV code-gen targets
 /// [Compound]
 alias cuda_spirv = cuda | spirv;
@@ -2627,6 +2631,9 @@ alias atomic_glsl_hlsl_nvapi_cuda9_int64 = atomic_glsl_int64 | hlsl_nvapi + _sm_
 /// (All implemented targets) Capabilities required to use atomic operations
 /// [Compound]
 alias atomic_glsl_hlsl_cuda_metal = atomic_glsl | _sm_5_0 | _cuda_sm_2_0 | metal;
+/// (All implemented targets including WGSL) Capabilities required to use atomic operations
+/// [Compound]
+alias atomic_glsl_hlsl_cuda_metal_wgsl = atomic_glsl | _sm_5_0 | _cuda_sm_2_0 | metal | wgsl;
 /// (All implemented targets) Capabilities required to use atomic operations (cuda_sm_9 tier atomics)
 /// [Compound]
 alias atomic_glsl_hlsl_cuda9_int64 = atomic_glsl_int64 | _sm_6_6 | _cuda_sm_9_0 | metal;

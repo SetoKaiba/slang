@@ -954,6 +954,9 @@ Compound Capabilities
 `abort`
 > Capabilities required to use 'abort'
 
+`address_of_targets`
+> Target capabilities supporting address-of operator
+
 `amplification_mesh`
 > Collection of shader stages
 
@@ -1010,6 +1013,9 @@ Compound Capabilities
 
 `atomic_glsl_hlsl_cuda_metal`
 > (All implemented targets) Capabilities required to use atomic operations
+
+`atomic_glsl_hlsl_cuda_metal_wgsl`
+> (All implemented targets including WGSL) Capabilities required to use atomic operations
 
 `atomic_glsl_hlsl_nvapi_cuda5_int64`
 > (All implemented targets) Capabilities required to use atomic operations of int64 (cuda_sm_5 tier atomics)

@@ -13,6 +13,7 @@
 #include "slang-ir-layout.h"
 #include "slang-ir-util.h"
 #include "slang-rich-diagnostics.h"
+#include "slang-target-program.h"
 
 namespace Slang
 {
@@ -31,6 +32,39 @@ struct ByteAddressBufferLegalizationContext
     TargetProgram* m_targetProgram = nullptr;
     TargetRequest* m_target = nullptr;
     ByteAddressBufferLegalizationOptions m_options;
+
+    bool isWGSLBdaResourceTableEnabled() const
+    {
+        if (m_targetProgram && isWGPUTarget(m_target))
+        {
+            return m_targetProgram->getOptionSet().getBoolOption(
+                CompilerOptionName::WGSLBdaResourceTable);
+        }
+        return false;
+    }
+
+    bool isWGSLResourceTableBuffer(IRInst* buffer) const
+    {
+        return isWGSLBdaResourceTableEnabled() && buffer && !as<IRGlobalParam>(buffer) &&
+               !as<IRGlobalVar>(buffer);
+    }
+
+    static bool isWGSLVectorizable32BitElement(IRType* elemType)
+    {
+        if (auto basic = as<IRBasicType>(elemType))
+        {
+            switch (basic->getBaseType())
+            {
+            case BaseType::Float:
+            case BaseType::Int:
+            case BaseType::UInt:
+                return true;
+            default:
+                return false;
+            }
+        }
+        return false;
+    }
 
     DiagnosticSink* m_sink = nullptr;
     // We will also use a central IR builder when generating new
@@ -611,6 +645,21 @@ struct ByteAddressBufferLegalizationContext
             //
             if (auto elementCountInst = as<IRIntLit>(vecType->getElementCount()))
             {
+                auto count = elementCountInst->getValue();
+                if (isWGSLResourceTableBuffer(buffer) && (count == 2 || count == 4) &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto uintVecType = m_builder.getVectorType(
+                        m_builder.getUIntType(),
+                        vecType->getElementCount());
+                    auto rawVec = emitSimpleLoad(uintVecType, buffer, baseOffset, immediateOffset);
+                    if (!rawVec)
+                        return nullptr;
+                    if (as<IRBasicType>(vecType->getElementType())->getBaseType() == BaseType::UInt)
+                        return rawVec;
+                    return m_builder.emitBitCast(vecType, rawVec);
+                }
+
                 // Emit an aligned vector load operation when using a LoadAligned inst.
                 // Else, fallback to scalarizing the loads.
                 IRSizeAndAlignment elementLayout;
@@ -895,12 +944,43 @@ struct ByteAddressBufferLegalizationContext
             }
         }
 
+        if (isWGSLResourceTableBuffer(buffer) && as<IRVectorType>(type))
+        {
+            IRInst* loadArgs[] = {buffer, offset};
+            return m_builder.emitIntrinsicInst(type, kIROp_ByteAddressBufferLoad, 2, loadArgs);
+        }
+
         if (m_options.lowerBasicTypeOps)
         {
             // Some platforms e.g. Metal does not allow loading basic types that are not 4-byte
             // sized. We need to lower such loads.
             IRSizeAndAlignment sizeAlignment;
             SLANG_RETURN_NULL_ON_FAIL(getNaturalSizeAndAlignment(m_target, type, &sizeAlignment));
+            if (isWGSLResourceTableBuffer(buffer) &&
+                (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType))
+            {
+                if (sizeAlignment.size == 8)
+                {
+                    auto vec2U32Type = m_builder.getVectorType(m_builder.getUIntType(), 2);
+                    IRInst* loadArgs[] = {buffer, offset};
+                    auto vec2Load = m_builder.emitIntrinsicInst(
+                        vec2U32Type,
+                        kIROp_ByteAddressBufferLoad,
+                        2,
+                        loadArgs);
+                    return m_builder.emitCastIntToPtr(type, vec2Load);
+                }
+                else if (sizeAlignment.size == 4)
+                {
+                    IRInst* loadArgs[] = {buffer, offset};
+                    auto u32Load = m_builder.emitIntrinsicInst(
+                        m_builder.getUIntType(),
+                        kIROp_ByteAddressBufferLoad,
+                        2,
+                        loadArgs);
+                    return m_builder.emitCastIntToPtr(type, u32Load);
+                }
+            }
             if (sizeAlignment.size == 8)
             {
                 // We need to load the value as two 4-byte values and then combine them.
@@ -929,6 +1009,10 @@ struct ByteAddressBufferLegalizationContext
                 // so we use proper cast operations instead of bit casts.
                 if (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType)
                 {
+                    if (isWGSLBdaResourceTableEnabled())
+                    {
+                        return m_builder.emitCastIntToPtr(type, loLoad);
+                    }
                     // Use proper cast operation instead of bit cast for pointers
                     return m_builder.emitCastIntToPtr(type, fullValue);
                 }
@@ -1060,7 +1144,8 @@ struct ByteAddressBufferLegalizationContext
         case kIROp_UIntPtrType:
         case kIROp_RawPointerType:
         case kIROp_PtrType:
-            if (isCPUTarget(m_target) && sizeof(void*) == 4)
+            if ((isCPUTarget(m_target) && sizeof(void*) == 4) ||
+                (isWGSLBdaResourceTableEnabled() && getPointerSize(m_target) == 4))
                 return BaseType::UInt;
             else
                 return BaseType::UInt64;
@@ -1569,6 +1654,19 @@ struct ByteAddressBufferLegalizationContext
         {
             if (auto elementCountInst = as<IRIntLit>(vecType->getElementCount()))
             {
+                auto count = elementCountInst->getValue();
+                if (isWGSLResourceTableBuffer(buffer) && (count == 2 || count == 4) &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto uintVecType = m_builder.getVectorType(
+                        m_builder.getUIntType(),
+                        vecType->getElementCount());
+                    IRInst* rawVal = value;
+                    if (as<IRBasicType>(vecType->getElementType())->getBaseType() != BaseType::UInt)
+                        rawVal = m_builder.emitBitCast(uintVecType, value);
+                    return emitSimpleStore(uintVecType, buffer, baseOffset, immediateOffset, rawVal);
+                }
+
                 // Emit an aligned vector store operation when using a StoreAligned inst.
                 // Else, fallback to scalarizing the stores.
 
@@ -1719,12 +1817,40 @@ struct ByteAddressBufferLegalizationContext
                 return SLANG_OK;
             }
         }
+        if (isWGSLResourceTableBuffer(buffer) && as<IRVectorType>(type))
+        {
+            m_builder.emitByteAddressBufferStore(buffer, offset, value);
+            return SLANG_OK;
+        }
+
         if (m_options.lowerBasicTypeOps)
         {
             // Some platforms e.g. Metal does not allow storing basic types that are not 4-byte
             // sized. We need to lower such stores.
             IRSizeAndAlignment sizeAlignment;
             SLANG_RETURN_ON_FAIL(getNaturalSizeAndAlignment(m_target, type, &sizeAlignment));
+            if (isWGSLResourceTableBuffer(buffer) &&
+                (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType))
+            {
+                if (sizeAlignment.size == 8)
+                {
+                    auto vec2U32Type = m_builder.getVectorType(m_builder.getUIntType(), 2);
+                    auto vec2Val =
+                        m_builder.emitIntrinsicInst(vec2U32Type, kIROp_CastPtrToInt, 1, &value);
+                    m_builder.emitByteAddressBufferStore(buffer, offset, vec2Val);
+                    return SLANG_OK;
+                }
+                else if (sizeAlignment.size == 4)
+                {
+                    auto u32Val = m_builder.emitIntrinsicInst(
+                        m_builder.getUIntType(),
+                        kIROp_CastPtrToInt,
+                        1,
+                        &value);
+                    m_builder.emitByteAddressBufferStore(buffer, offset, u32Val);
+                    return SLANG_OK;
+                }
+            }
             if (sizeAlignment.size == 8)
             {
                 // We need to store the value as two 4-byte values.
@@ -1735,6 +1861,17 @@ struct ByteAddressBufferLegalizationContext
                 IRInst* uint64Val;
                 if (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType)
                 {
+                    if (isWGSLBdaResourceTableEnabled())
+                    {
+                        loVal = m_builder.emitCast(m_builder.getUIntType(), m_builder.emitCastPtrToInt(value));
+                        hiVal = m_builder.getIntValue(m_builder.getUIntType(), 0);
+                        auto loOffset = offset;
+                        auto hiOffset = emitOffsetAddIfNeeded(offset, 4);
+                        IRInst* alignment = m_builder.getIntValue(m_builder.getUIntType(), 0);
+                        m_builder.emitByteAddressBufferStore(buffer, loOffset, alignment, loVal);
+                        m_builder.emitByteAddressBufferStore(buffer, hiOffset, alignment, hiVal);
+                        return SLANG_OK;
+                    }
                     // Use proper cast operation instead of bit cast for pointers
                     uint64Val = m_builder.emitCastPtrToInt(value);
                 }

@@ -4,6 +4,7 @@
 #include "slang-ir-legalize-binary-operator.h"
 #include "slang-ir-legalize-global-values.h"
 #include "slang-ir-legalize-varying-params.h"
+#include "slang-ir-layout.h"
 #include "slang-ir-specialize-address-space.h"
 #include "slang-ir-util.h"
 #include "slang-ir.h"
@@ -57,6 +58,12 @@ static void legalizeCall(IRCall* call)
         auto arg = call->getArg(i);
         auto ptrType = as<IRPtrTypeBase>(arg->getDataType());
         if (!ptrType)
+            continue;
+
+        // User buffer pointers (BDA pointers lowered via ResourceTable storage_buffer) are passed
+        // by value rather than as stack references. Skip bridging them through function-space
+        // temporaries.
+        if (isUserPointerType(ptrType) || ptrType->getAddressSpace() == AddressSpace::UserPointer)
             continue;
 
         auto argOp = arg->getOp();
@@ -353,6 +360,1277 @@ void specializeAddressSpaceForWGSL(IRModule* module)
 {
     WGSLAddressSpaceAssigner wgslAddressSpaceAssigner;
     specializeAddressSpace(module, &wgslAddressSpaceAssigner);
+}
+
+static bool _isRawPointerType(IRType* type)
+{
+    if (!type)
+        return false;
+    if (isUserPointerType(type))
+        return true;
+    if (type->getOp() == kIROp_RawPointerType)
+        return true;
+    if (auto ptrType = as<IRPtrTypeBase>(type))
+    {
+        if (ptrType->getAddressSpace() == AddressSpace::UserPointer)
+            return true;
+    }
+    return false;
+}
+
+static bool _isRawPointer(IRInst* inst)
+{
+    return inst && _isRawPointerType(inst->getDataType());
+}
+
+static bool _isAtomicInstOp(IROp op)
+{
+    switch (op)
+    {
+    case kIROp_AtomicLoad:
+    case kIROp_AtomicStore:
+    case kIROp_AtomicExchange:
+    case kIROp_AtomicCompareExchange:
+    case kIROp_AtomicAdd:
+    case kIROp_AtomicSub:
+    case kIROp_AtomicAnd:
+    case kIROp_AtomicOr:
+    case kIROp_AtomicXor:
+    case kIROp_AtomicMin:
+    case kIROp_AtomicMax:
+    case kIROp_AtomicInc:
+    case kIROp_AtomicDec:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool _isRawPointerArithmeticOp(IROp op)
+{
+    switch (op)
+    {
+    case kIROp_GetOffsetPtr:
+    case kIROp_GetElementPtr:
+    case kIROp_FieldAddress:
+    case kIROp_Add:
+    case kIROp_Sub:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool _isImmutableGlobalVar(IRGlobalVar* gv)
+{
+    if (!gv)
+        return false;
+    for (auto use = gv->firstUse; use; use = use->nextUse)
+    {
+        auto user = use->getUser();
+        if (as<IRDecoration>(user))
+            continue;
+        auto load = as<IRLoad>(user);
+        if (!load || load->getPtr() != gv)
+            return false;
+    }
+    return true;
+}
+
+static IRFunc* _findOrCreateWGSLResourceTableIntrinsic(
+    IRModule* module,
+    UnownedStringSlice nameHint,
+    UnownedStringSlice wgslTemplate,
+    IRType* resultType,
+    UInt paramCount,
+    IRType* const* paramTypes,
+    bool readNone)
+{
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (auto func = as<IRFunc>(inst))
+        {
+            if (auto hint = func->findDecoration<IRNameHintDecoration>())
+            {
+                if (hint->getName() == nameHint)
+                    return func;
+            }
+        }
+    }
+
+    IRBuilder builder(module);
+    builder.setInsertBefore(module->getModuleInst()->getFirstChild());
+    auto func = builder.createFunc();
+    auto funcType = builder.getFuncType(paramCount, paramTypes, resultType);
+    func->setFullType(funcType);
+    builder.addNameHintDecoration(func, nameHint);
+    builder.addTargetIntrinsicDecoration(func, CapabilitySet(CapabilityName::wgsl), wgslTemplate);
+    builder.addDecoration(
+        func,
+        kIROp_RequireWGSLExtensionDecoration,
+        builder.getStringValue(toSlice("chromium_experimental_resource_table")));
+    if (readNone)
+    {
+        builder.addDecoration(func, kIROp_ReadNoneDecoration);
+    }
+    return func;
+}
+
+static IRFunc* _findOrCreateGetStorageBufferFunc(IRModule* module, bool isRW)
+{
+    IRBuilder builder(module);
+    IRType* uintType = builder.getUIntType();
+    IRType* bufType = (IRType*)builder.getType(
+        isRW ? kIROp_HLSLRWByteAddressBufferType : kIROp_HLSLByteAddressBufferType);
+    IRType* params[] = {uintType};
+    return _findOrCreateWGSLResourceTableIntrinsic(
+        module,
+        isRW ? toSlice("__wgsl_get_storage_buffer_rw") : toSlice("__wgsl_get_storage_buffer_read"),
+        isRW ? toSlice("getResource<storage_buffer<read_write>>($0)")
+             : toSlice("getResource<storage_buffer<read>>($0)"),
+        bufType,
+        1,
+        params,
+        /*readNone=*/true);
+}
+
+static IRFunc* _findOrCreateBufferLoad2Func(IRModule* module)
+{
+    IRBuilder builder(module);
+    IRType* readBufType = (IRType*)builder.getType(kIROp_HLSLByteAddressBufferType);
+    IRType* uintType = builder.getUIntType();
+    IRType* vec2U32Type = builder.getVectorType(uintType, 2);
+    IRType* params[] = {readBufType, uintType};
+    return _findOrCreateWGSLResourceTableIntrinsic(
+        module,
+        toSlice("__wgsl_buffer_load2_read"),
+        toSlice("bufferLoad2($0, $1)"),
+        vec2U32Type,
+        2,
+        params,
+        /*readNone=*/true);
+}
+
+static IRFunc* _findOrCreateBufferAtomicFunc(IRModule* module, IROp atomicOp)
+{
+    IRBuilder builder(module);
+    IRType* rwBufType = (IRType*)builder.getType(kIROp_HLSLRWByteAddressBufferType);
+    IRType* uintType = builder.getUIntType();
+    IRType* voidType = builder.getVoidType();
+
+    switch (atomicOp)
+    {
+    case kIROp_AtomicLoad:
+        {
+            IRType* params[] = {rwBufType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_load"),
+                toSlice("bufferAtomicLoad($0, $1)"),
+                uintType,
+                2,
+                params,
+                false);
+        }
+    case kIROp_AtomicStore:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_store"),
+                toSlice("bufferAtomicStore($0, $1, $2)"),
+                voidType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicCompareExchange:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_cas"),
+                toSlice("bufferAtomicCompareExchange($0, $1, $2, $3)"),
+                uintType,
+                4,
+                params,
+                false);
+        }
+    case kIROp_AtomicAdd:
+    case kIROp_AtomicInc:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_add"),
+                toSlice("bufferAtomicAdd($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicSub:
+    case kIROp_AtomicDec:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_sub"),
+                toSlice("bufferAtomicSub($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicMax:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_max"),
+                toSlice("bufferAtomicMax($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicMin:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_min"),
+                toSlice("bufferAtomicMin($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicAnd:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_and"),
+                toSlice("bufferAtomicAnd($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicOr:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_or"),
+                toSlice("bufferAtomicOr($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicXor:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_xor"),
+                toSlice("bufferAtomicXor($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    case kIROp_AtomicExchange:
+        {
+            IRType* params[] = {rwBufType, uintType, uintType};
+            return _findOrCreateWGSLResourceTableIntrinsic(
+                module,
+                toSlice("__wgsl_buffer_atomic_exchange"),
+                toSlice("bufferAtomicExchange($0, $1, $2)"),
+                uintType,
+                3,
+                params,
+                false);
+        }
+    default:
+        SLANG_UNEXPECTED("Unhandled atomic opcode in WGSL ResourceTable BDA lowering");
+    }
+}
+
+struct WGSLPointerSlotOffset
+{
+    IRInst* slot = nullptr;
+    IRInst* offset = nullptr;
+    IRInst* baseAddr = nullptr;
+};
+
+struct WGSLHandleCacheKey
+{
+    IRFunc* func = nullptr;
+    IRInst* slot = nullptr;
+    bool isRW = false;
+
+    bool operator==(const WGSLHandleCacheKey& other) const
+    {
+        return func == other.func && slot == other.slot && isRW == other.isRW;
+    }
+
+    HashCode getHashCode() const
+    {
+        return combineHash(
+            combineHash(Slang::getHashCode(func), Slang::getHashCode(slot)),
+            Slang::getHashCode(isRW));
+    }
+};
+
+struct WGSLGlobalLoadCacheKey
+{
+    IRFunc* func = nullptr;
+    IRGlobalVar* globalVar = nullptr;
+
+    bool operator==(const WGSLGlobalLoadCacheKey& other) const
+    {
+        return func == other.func && globalVar == other.globalVar;
+    }
+
+    HashCode getHashCode() const
+    {
+        return combineHash(Slang::getHashCode(func), Slang::getHashCode(globalVar));
+    }
+};
+
+struct WGSLResourceTableBdaContext
+{
+    IRModule* module = nullptr;
+    TargetProgram* targetProgram = nullptr;
+    bool is64Bit = true;
+    Dictionary<IRInst*, WGSLPointerSlotOffset> slotOffsetCache;
+    Dictionary<WGSLHandleCacheKey, IRInst*> handleCache;
+    Dictionary<WGSLGlobalLoadCacheKey, IRInst*> hoistedGlobalLoadCache;
+    Dictionary<IRFunc*, IRInst*> lastHoistedHandlePerFunc;
+
+    void setInsertAfterEntryHandles(IRBuilder& builder, IRFunc* func, IRBlock* block)
+    {
+        if (func && block == func->getFirstBlock())
+        {
+            IRInst* lastHandle = nullptr;
+            if (lastHoistedHandlePerFunc.tryGetValue(func, lastHandle) && lastHandle)
+            {
+                builder.setInsertAfter(lastHandle);
+                return;
+            }
+        }
+        builder.setInsertBefore(block->getFirstOrdinaryInst());
+    }
+
+    IRInst* getOrHoistImmutableGlobalLoad(IRFunc* func, IRGlobalVar* gv)
+    {
+        WGSLGlobalLoadCacheKey key{func, gv};
+        IRInst* cached = nullptr;
+        if (hoistedGlobalLoadCache.tryGetValue(key, cached))
+            return cached;
+
+        auto firstBlock = func->getFirstBlock();
+        SLANG_ASSERT(firstBlock);
+        IRBuilder entryBuilder(module);
+        setInsertAfterEntryHandles(entryBuilder, func, firstBlock);
+        auto hoisted = entryBuilder.emitLoad(gv);
+        hoistedGlobalLoadCache.add(key, hoisted);
+        return hoisted;
+    }
+
+    static constexpr uint32_t kWasm32PageShift = 20u;
+    static constexpr uint32_t kWasm32PageTableSlot = 65280u;
+    static constexpr uint32_t kWasm32PteByteShift = 3u;
+
+    WGSLPointerSlotOffset splitWasm32PointerU32(
+        IRBuilder& builder,
+        IRFunc* currentFunc,
+        IRInst* rawU32)
+    {
+        auto u32Type = builder.getUIntType();
+        auto vec2U32Type = builder.getVectorType(u32Type, 2);
+        auto ptHandle = getOrCreateStorageBufferHandle(
+            currentFunc,
+            builder.getIntValue(u32Type, kWasm32PageTableSlot),
+            /*isRW=*/false);
+        auto page =
+            builder.emitShr(u32Type, rawU32, builder.getIntValue(u32Type, kWasm32PageShift));
+        auto pteByteOffset =
+            builder.emitShl(u32Type, page, builder.getIntValue(u32Type, kWasm32PteByteShift));
+        auto load2Func = _findOrCreateBufferLoad2Func(module);
+        IRInst* loadArgs[] = {ptHandle, pteByteOffset};
+        auto pte = builder.emitCallInst(vec2U32Type, load2Func, 2, loadArgs);
+        auto slot = builder.emitElementExtract(pte, IRIntegerValue(0));
+        auto baseAddr = builder.emitElementExtract(pte, IRIntegerValue(1));
+        auto offset = builder.emitSub(u32Type, rawU32, baseAddr);
+        return {slot, offset, baseAddr};
+    }
+
+    IRInst* emitScaledOffsetDelta(
+        IRBuilder& builder,
+        IRInst* baseOffset,
+        IRInst* index,
+        IRIntegerValue stride,
+        bool isSub)
+    {
+        auto u32Type = builder.getUIntType();
+        if (auto idxLit = as<IRIntLit>(index))
+        {
+            IRIntegerValue totalDelta = idxLit->getValue() * stride;
+            if (totalDelta == 0)
+                return baseOffset;
+            auto deltaVal = builder.getIntValue(u32Type, (uint32_t)totalDelta);
+            return isSub ? builder.emitSub(u32Type, baseOffset, deltaVal)
+                         : builder.emitAdd(u32Type, baseOffset, deltaVal);
+        }
+
+        IRInst* indexU32 = (index->getDataType() == u32Type)
+                               ? index
+                               : builder.emitCast(u32Type, index);
+        IRInst* delta = (stride == 1)
+                            ? indexU32
+                            : builder.emitMul(
+                                  u32Type,
+                                  indexU32,
+                                  builder.getIntValue(u32Type, (uint32_t)stride));
+        return isSub ? builder.emitSub(u32Type, baseOffset, delta)
+                     : builder.emitAdd(u32Type, baseOffset, delta);
+    }
+
+    WGSLPointerSlotOffset getPointerSlotAndOffset(IRBuilder& builder, IRFunc* currentFunc, IRInst* ptr)
+    {
+        const bool inBlock = as<IRBlock>(ptr->getParent()) != nullptr;
+        WGSLPointerSlotOffset cached;
+        if (inBlock && slotOffsetCache.tryGetValue(ptr, cached))
+            return cached;
+
+        // Hoist repeated loads of an immutable global pointer variable (e.g. `static Root* root`)
+        // to the function entry block so `slot` and `getResource` are shared across loops/blocks.
+        if (auto load = as<IRLoad>(ptr))
+        {
+            if (auto gv = as<IRGlobalVar>(load->getPtr()))
+            {
+                if (_isImmutableGlobalVar(gv) && currentFunc && currentFunc->getFirstBlock())
+                {
+                    auto hoistedLoad = getOrHoistImmutableGlobalLoad(currentFunc, gv);
+                    if (hoistedLoad != ptr)
+                    {
+                        auto so = getPointerSlotAndOffset(builder, currentFunc, hoistedLoad);
+                        if (inBlock)
+                            slotOffsetCache.add(ptr, so);
+                        return so;
+                    }
+                }
+            }
+        }
+
+        auto savedLoc = builder.getInsertLoc();
+        if (inBlock)
+        {
+            if (as<IRParam, IRDynamicCastBehavior::NoUnwrap>(ptr))
+            {
+                setInsertAfterEntryHandles(builder, currentFunc, as<IRBlock>(ptr->getParent()));
+            }
+            else
+            {
+                setInsertAfterOrdinaryInst(&builder, ptr);
+            }
+        }
+
+        auto u32Type = builder.getUIntType();
+        auto vec2U32Type = builder.getVectorType(u32Type, 2);
+        WGSLPointerSlotOffset result;
+
+        switch (ptr->getOp())
+        {
+        case kIROp_PtrLit:
+            {
+                auto ptrLit = as<IRPtrLit>(ptr);
+                uint64_t val =
+                    (ptrLit && ptrLit->getValue()) ? (uint64_t)(uintptr_t)ptrLit->getValue() : 0ULL;
+                if (is64Bit)
+                {
+                    result.offset = builder.getIntValue(u32Type, (uint32_t)(val & 0xFFFFFFFFu));
+                    result.slot = builder.getIntValue(u32Type, (uint32_t)(val >> 32));
+                }
+                else
+                {
+                    uint32_t v32 = (uint32_t)val;
+                    if (v32 == 0u)
+                    {
+                        result.slot = builder.getIntValue(u32Type, 0u);
+                        result.offset = builder.getIntValue(u32Type, 0u);
+                        result.baseAddr = builder.getIntValue(u32Type, 0u);
+                    }
+                    else
+                    {
+                        result = splitWasm32PointerU32(
+                            builder,
+                            currentFunc,
+                            builder.getIntValue(u32Type, v32));
+                    }
+                }
+            }
+            break;
+
+        case kIROp_CastIntToPtr:
+            {
+                auto op0 = ptr->getOperand(0);
+                if (is64Bit)
+                {
+                    if (as<IRVectorType>(op0->getDataType()))
+                    {
+                        result.offset = builder.emitElementExtract(op0, IRIntegerValue(0));
+                        result.slot = builder.emitElementExtract(op0, IRIntegerValue(1));
+                    }
+                    else if (auto intLit = as<IRIntLit>(op0))
+                    {
+                        uint64_t val = (uint64_t)intLit->getValue();
+                        result.offset = builder.getIntValue(u32Type, (uint32_t)(val & 0xFFFFFFFFu));
+                        result.slot = builder.getIntValue(u32Type, (uint32_t)(val >> 32));
+                    }
+                    else
+                    {
+                        auto inner = op0;
+                        while (auto intCast = as<IRIntCast>(inner))
+                            inner = intCast->getOperand(0);
+                        if (as<IRVectorType>(inner->getDataType()))
+                        {
+                            result.offset = builder.emitElementExtract(inner, IRIntegerValue(0));
+                            result.slot = builder.emitElementExtract(inner, IRIntegerValue(1));
+                        }
+                        else if (
+                            inner->getOp() == kIROp_CastPtrToInt &&
+                            _isRawPointer(inner->getOperand(0)))
+                        {
+                            result =
+                                getPointerSlotAndOffset(builder, currentFunc, inner->getOperand(0));
+                        }
+                        else
+                        {
+                            auto vec2Val =
+                                builder.emitIntrinsicInst(vec2U32Type, kIROp_CastPtrToInt, 1, &ptr);
+                            result.offset = builder.emitElementExtract(vec2Val, IRIntegerValue(0));
+                            result.slot = builder.emitElementExtract(vec2Val, IRIntegerValue(1));
+                        }
+                    }
+                }
+                else
+                {
+                    auto inner = op0;
+                    while (auto intCast = as<IRIntCast>(inner))
+                        inner = intCast->getOperand(0);
+                    if (inner->getOp() == kIROp_CastPtrToInt && _isRawPointer(inner->getOperand(0)))
+                    {
+                        result =
+                            getPointerSlotAndOffset(builder, currentFunc, inner->getOperand(0));
+                    }
+                    else if (auto intLit = as<IRIntLit>(inner))
+                    {
+                        uint32_t v32 = (uint32_t)intLit->getValue();
+                        if (v32 == 0u)
+                        {
+                            result.slot = builder.getIntValue(u32Type, 0u);
+                            result.offset = builder.getIntValue(u32Type, 0u);
+                            result.baseAddr = builder.getIntValue(u32Type, 0u);
+                        }
+                        else
+                        {
+                            result = splitWasm32PointerU32(
+                                builder,
+                                currentFunc,
+                                builder.getIntValue(u32Type, v32));
+                        }
+                    }
+                    else
+                    {
+                        auto rawU32 = (inner->getDataType() == u32Type)
+                                          ? inner
+                                          : builder.emitCast(u32Type, inner);
+                        result = splitWasm32PointerU32(builder, currentFunc, rawU32);
+                    }
+                }
+            }
+            break;
+
+        case kIROp_PtrCast:
+        case kIROp_BitCast:
+            {
+                auto op0 = ptr->getOperand(0);
+                if (_isRawPointer(op0))
+                {
+                    result = getPointerSlotAndOffset(builder, currentFunc, op0);
+                }
+                else if (is64Bit && as<IRVectorType>(op0->getDataType()))
+                {
+                    result.offset = builder.emitElementExtract(op0, IRIntegerValue(0));
+                    result.slot = builder.emitElementExtract(op0, IRIntegerValue(1));
+                }
+                else if (is64Bit)
+                {
+                    auto vec2Val =
+                        builder.emitIntrinsicInst(vec2U32Type, kIROp_CastPtrToInt, 1, &ptr);
+                    result.offset = builder.emitElementExtract(vec2Val, IRIntegerValue(0));
+                    result.slot = builder.emitElementExtract(vec2Val, IRIntegerValue(1));
+                }
+                else
+                {
+                    auto rawU32 = builder.emitIntrinsicInst(u32Type, kIROp_CastPtrToInt, 1, &ptr);
+                    result = splitWasm32PointerU32(builder, currentFunc, rawU32);
+                }
+            }
+            break;
+
+        case kIROp_GetOffsetPtr:
+        case kIROp_GetElementPtr:
+            {
+                auto basePtr = ptr->getOperand(0);
+                auto index = ptr->getOperand(1);
+                auto base = getPointerSlotAndOffset(builder, currentFunc, basePtr);
+                auto ptrType = as<IRPtrTypeBase>(ptr->getDataType());
+                SLANG_ASSERT(ptrType);
+                auto elemType = (IRType*)ptrType->getValueType();
+                IRSizeAndAlignment sizeAlignment;
+                getNaturalSizeAndAlignment(targetProgram->getTargetReq(), elemType, &sizeAlignment);
+                result.slot = base.slot;
+                result.baseAddr = base.baseAddr;
+                result.offset = emitScaledOffsetDelta(
+                    builder,
+                    base.offset,
+                    index,
+                    sizeAlignment.getStride(),
+                    /*isSub=*/false);
+            }
+            break;
+
+        case kIROp_FieldAddress:
+            {
+                auto basePtr = ptr->getOperand(0);
+                auto fieldKey = ptr->getOperand(1);
+                auto base = getPointerSlotAndOffset(builder, currentFunc, basePtr);
+                auto ptrType = as<IRPtrTypeBase>(basePtr->getDataType());
+                SLANG_ASSERT(ptrType);
+                auto structType = as<IRStructType>(ptrType->getValueType());
+                SLANG_ASSERT(structType);
+                IRStructField* targetField = nullptr;
+                for (auto field : structType->getFields())
+                {
+                    if (field->getKey() == fieldKey)
+                    {
+                        targetField = field;
+                        break;
+                    }
+                }
+                IRIntegerValue fieldOffset = 0;
+                if (targetField)
+                {
+                    getNaturalOffset(targetProgram->getTargetReq(), targetField, &fieldOffset);
+                }
+                result.slot = base.slot;
+                result.baseAddr = base.baseAddr;
+                if (fieldOffset == 0)
+                {
+                    result.offset = base.offset;
+                }
+                else
+                {
+                    auto offsetVal = builder.getIntValue(u32Type, (uint32_t)fieldOffset);
+                    result.offset = builder.emitAdd(u32Type, base.offset, offsetVal);
+                }
+            }
+            break;
+
+        case kIROp_Add:
+            {
+                IRInst* ptrOp =
+                    _isRawPointer(ptr->getOperand(0)) ? ptr->getOperand(0) : ptr->getOperand(1);
+                IRInst* idxOp = (ptrOp == ptr->getOperand(0)) ? ptr->getOperand(1) : ptr->getOperand(0);
+                auto base = getPointerSlotAndOffset(builder, currentFunc, ptrOp);
+                auto ptrType = as<IRPtrTypeBase>(ptrOp->getDataType());
+                auto elemType = (IRType*)ptrType->getValueType();
+                IRSizeAndAlignment sizeAlignment;
+                getNaturalSizeAndAlignment(targetProgram->getTargetReq(), elemType, &sizeAlignment);
+                result.slot = base.slot;
+                result.baseAddr = base.baseAddr;
+                result.offset = emitScaledOffsetDelta(
+                    builder,
+                    base.offset,
+                    idxOp,
+                    sizeAlignment.getStride(),
+                    /*isSub=*/false);
+            }
+            break;
+
+        case kIROp_Sub:
+            {
+                auto ptrOp = ptr->getOperand(0);
+                auto idxOp = ptr->getOperand(1);
+                auto base = getPointerSlotAndOffset(builder, currentFunc, ptrOp);
+                auto ptrType = as<IRPtrTypeBase>(ptrOp->getDataType());
+                auto elemType = (IRType*)ptrType->getValueType();
+                IRSizeAndAlignment sizeAlignment;
+                getNaturalSizeAndAlignment(targetProgram->getTargetReq(), elemType, &sizeAlignment);
+                result.slot = base.slot;
+                result.baseAddr = base.baseAddr;
+                result.offset = emitScaledOffsetDelta(
+                    builder,
+                    base.offset,
+                    idxOp,
+                    sizeAlignment.getStride(),
+                    /*isSub=*/true);
+            }
+            break;
+
+        default:
+            {
+                if (is64Bit)
+                {
+                    auto vec2Val =
+                        builder.emitIntrinsicInst(vec2U32Type, kIROp_CastPtrToInt, 1, &ptr);
+                    result.offset = builder.emitElementExtract(vec2Val, IRIntegerValue(0));
+                    result.slot = builder.emitElementExtract(vec2Val, IRIntegerValue(1));
+                }
+                else
+                {
+                    auto rawU32 = builder.emitIntrinsicInst(u32Type, kIROp_CastPtrToInt, 1, &ptr);
+                    result = splitWasm32PointerU32(builder, currentFunc, rawU32);
+                }
+            }
+            break;
+        }
+
+        builder.setInsertLoc(savedLoc);
+        if (inBlock)
+        {
+            slotOffsetCache.add(ptr, result);
+        }
+        return result;
+    }
+
+    IRInst* getOrCreateStorageBufferHandle(IRFunc* currentFunc, IRInst* slotU32, bool isRW)
+    {
+        WGSLHandleCacheKey key{currentFunc, slotU32, isRW};
+        IRInst* cached = nullptr;
+        const bool isBlockLocalSlot = as<IRBlock>(slotU32->getParent()) != nullptr;
+        if (handleCache.tryGetValue(key, cached))
+            return cached;
+
+        auto getBufFunc = _findOrCreateGetStorageBufferFunc(module, isRW);
+        IRBuilder handleBuilder(module);
+        if (isBlockLocalSlot)
+        {
+            setInsertAfterOrdinaryInst(&handleBuilder, slotU32);
+        }
+        else
+        {
+            SLANG_ASSERT(currentFunc && currentFunc->getFirstBlock());
+            auto firstBlock = currentFunc->getFirstBlock();
+            IRInst* lastHandle = nullptr;
+            if (lastHoistedHandlePerFunc.tryGetValue(currentFunc, lastHandle) && lastHandle)
+            {
+                handleBuilder.setInsertAfter(lastHandle);
+            }
+            else
+            {
+                handleBuilder.setInsertBefore(firstBlock->getFirstOrdinaryInst());
+            }
+        }
+
+        auto bufType = getBufFunc->getResultType();
+        IRInst* args[] = {slotU32};
+        auto handle = handleBuilder.emitCallInst(bufType, getBufFunc, 1, args);
+        handleCache.add(key, handle);
+        if (!isBlockLocalSlot && currentFunc)
+        {
+            lastHoistedHandlePerFunc.set(currentFunc, handle);
+        }
+        return handle;
+    }
+
+    IRInst* packPointerFromSlotAndOffset(
+        IRBuilder& builder,
+        IRType* ptrType,
+        WGSLPointerSlotOffset so)
+    {
+        auto u32Type = builder.getUIntType();
+        if (is64Bit)
+        {
+            auto vec2U32Type = builder.getVectorType(u32Type, 2);
+            IRInst* elems[] = {so.offset, so.slot};
+            auto vec2Val = builder.emitMakeVector(vec2U32Type, 2, elems);
+            return builder.emitCastIntToPtr(ptrType, vec2Val);
+        }
+        else
+        {
+            IRInst* packed = so.offset;
+            if (so.baseAddr)
+            {
+                auto baseLit = as<IRIntLit>(so.baseAddr);
+                if (!baseLit || baseLit->getValue() != 0)
+                {
+                    packed = builder.emitAdd(u32Type, so.baseAddr, so.offset);
+                }
+            }
+            return builder.emitCastIntToPtr(ptrType, packed);
+        }
+    }
+};
+
+static bool _lowerRawPointersForWGSLResourceTable(
+    IRModule* module,
+    TargetProgram* targetProgram,
+    const HashSet<IRFunc*>& reachableFuncs)
+{
+    const bool is64Bit = getPointerSize(targetProgram->getTargetReq()) == sizeof(uint64_t);
+
+    // Normalize any bit_cast<Ptr>(vec2<u32>) or bit_cast<vec2<u32>>(Ptr) in global initializers
+    // and reachable functions so downstream lowerBitCast never introduces u64 ops.
+    if (is64Bit)
+    {
+        auto normalizeBitCastsInCode = [](IRGlobalValueWithCode* code)
+        {
+            for (auto block : code->getBlocks())
+            {
+                for (auto child : block->getModifiableChildren())
+                {
+                    if (child->getOp() != kIROp_BitCast)
+                        continue;
+                    auto dstType = child->getDataType();
+                    auto src = child->getOperand(0);
+                    auto srcType = src->getDataType();
+                    if (_isRawPointerType(dstType) && as<IRVectorType>(srcType))
+                    {
+                        IRBuilder b(child);
+                        b.setInsertBefore(child);
+                        auto replacement = b.emitCastIntToPtr(dstType, src);
+                        child->replaceUsesWith(replacement);
+                        child->removeAndDeallocate();
+                    }
+                    else if (as<IRVectorType>(dstType) && _isRawPointerType(srcType))
+                    {
+                        IRBuilder b(child);
+                        b.setInsertBefore(child);
+                        auto replacement = b.emitIntrinsicInst(dstType, kIROp_CastPtrToInt, 1, &src);
+                        child->replaceUsesWith(replacement);
+                        child->removeAndDeallocate();
+                    }
+                }
+            }
+        };
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (auto gv = as<IRGlobalVar>(inst))
+                normalizeBitCastsInCode(gv);
+        }
+        for (auto func : reachableFuncs)
+            normalizeBitCastsInCode(func);
+    }
+
+    struct FuncInstPair
+    {
+        IRFunc* func;
+        IRInst* inst;
+    };
+    List<FuncInstPair> rawLoads;
+    List<FuncInstPair> rawStores;
+    List<FuncInstPair> rawAtomics;
+    List<FuncInstPair> rawPtrArith;
+
+    for (auto func : reachableFuncs)
+    {
+        for (auto block : func->getBlocks())
+        {
+            for (auto child : block->getChildren())
+            {
+                if (auto load = as<IRLoad>(child))
+                {
+                    if (_isRawPointer(load->getPtr()))
+                    {
+                        rawLoads.add({func, load});
+                    }
+                }
+                else if (auto store = as<IRStore>(child))
+                {
+                    if (_isRawPointer(store->getPtr()))
+                    {
+                        rawStores.add({func, store});
+                    }
+                }
+                else if (_isAtomicInstOp(child->getOp()))
+                {
+                    if (child->getOperandCount() > 0 && _isRawPointer(child->getOperand(0)))
+                    {
+                        rawAtomics.add({func, child});
+                    }
+                }
+                else if (_isRawPointerArithmeticOp(child->getOp()) && _isRawPointer(child))
+                {
+                    rawPtrArith.add({func, child});
+                }
+            }
+        }
+    }
+
+    const bool hasRawPointerAccess =
+        rawLoads.getCount() > 0 || rawStores.getCount() > 0 || rawAtomics.getCount() > 0;
+    if (!hasRawPointerAccess && rawPtrArith.getCount() == 0)
+        return false;
+
+    WGSLResourceTableBdaContext ctx;
+    ctx.module = module;
+    ctx.targetProgram = targetProgram;
+    ctx.is64Bit = is64Bit;
+
+    for (auto& item : rawLoads)
+    {
+        auto load = cast<IRLoad>(item.inst);
+        IRBuilder builder(load);
+        builder.setInsertBefore(load);
+        auto so = ctx.getPointerSlotAndOffset(builder, item.func, load->getPtr());
+        auto bufHandle = ctx.getOrCreateStorageBufferHandle(item.func, so.slot, /*isRW=*/false);
+        auto alignment = builder.getIntValue(builder.getUIntType(), 0);
+        IRInst* args[] = {bufHandle, so.offset, alignment};
+        auto bufLoad = builder.emitIntrinsicInst(
+            load->getDataType(),
+            kIROp_ByteAddressBufferLoad,
+            3,
+            args);
+        WGSLPointerSlotOffset existingSO;
+        if (ctx.slotOffsetCache.tryGetValue(load, existingSO))
+        {
+            ctx.slotOffsetCache.add(bufLoad, existingSO);
+        }
+        load->replaceUsesWith(bufLoad);
+        load->removeAndDeallocate();
+    }
+
+    for (auto& item : rawStores)
+    {
+        auto store = cast<IRStore>(item.inst);
+        IRBuilder builder(store);
+        builder.setInsertBefore(store);
+        auto so = ctx.getPointerSlotAndOffset(builder, item.func, store->getPtr());
+        auto bufHandle = ctx.getOrCreateStorageBufferHandle(item.func, so.slot, /*isRW=*/true);
+        auto alignment = builder.getIntValue(builder.getUIntType(), 0);
+        builder.emitByteAddressBufferStore(bufHandle, so.offset, alignment, store->getVal());
+        store->removeAndDeallocate();
+    }
+
+    for (auto& item : rawAtomics)
+    {
+        auto atomicInst = item.inst;
+        IRBuilder builder(atomicInst);
+        builder.setInsertBefore(atomicInst);
+        auto u32Type = builder.getUIntType();
+        auto so = ctx.getPointerSlotAndOffset(builder, item.func, atomicInst->getOperand(0));
+        auto bufHandle = ctx.getOrCreateStorageBufferHandle(item.func, so.slot, /*isRW=*/true);
+        auto atomicFunc = _findOrCreateBufferAtomicFunc(module, atomicInst->getOp());
+
+        auto toU32 = [&](IRInst* val) -> IRInst*
+        {
+            if (val->getDataType() == u32Type)
+                return val;
+            return builder.emitBitCast(u32Type, val);
+        };
+
+        IRInst* callInst = nullptr;
+        switch (atomicInst->getOp())
+        {
+        case kIROp_AtomicLoad:
+            {
+                IRInst* args[] = {bufHandle, so.offset};
+                callInst = builder.emitCallInst(u32Type, atomicFunc, 2, args);
+            }
+            break;
+        case kIROp_AtomicStore:
+            {
+                IRInst* args[] = {bufHandle, so.offset, toU32(atomicInst->getOperand(1))};
+                callInst = builder.emitCallInst(builder.getVoidType(), atomicFunc, 3, args);
+            }
+            break;
+        case kIROp_AtomicCompareExchange:
+            {
+                IRInst* args[] = {
+                    bufHandle,
+                    so.offset,
+                    toU32(atomicInst->getOperand(1)),
+                    toU32(atomicInst->getOperand(2))};
+                callInst = builder.emitCallInst(u32Type, atomicFunc, 4, args);
+            }
+            break;
+        case kIROp_AtomicInc:
+        case kIROp_AtomicDec:
+            {
+                IRInst* args[] = {bufHandle, so.offset, builder.getIntValue(u32Type, 1u)};
+                callInst = builder.emitCallInst(u32Type, atomicFunc, 3, args);
+            }
+            break;
+        default:
+            {
+                IRInst* args[] = {bufHandle, so.offset, toU32(atomicInst->getOperand(1))};
+                callInst = builder.emitCallInst(u32Type, atomicFunc, 3, args);
+            }
+            break;
+        }
+
+        if (atomicInst->getOp() != kIROp_AtomicStore)
+        {
+            IRInst* finalRes = callInst;
+            auto origType = atomicInst->getDataType();
+            if (origType && origType != u32Type && !as<IRVoidType>(origType))
+            {
+                finalRes = builder.emitBitCast(origType, callInst);
+            }
+            atomicInst->replaceUsesWith(finalRes);
+        }
+        atomicInst->removeAndDeallocate();
+    }
+
+    // Prune dead pointer-arithmetic chains first so we only materialize escaping pointers.
+    bool removedAny = true;
+    while (removedAny)
+    {
+        removedAny = false;
+        for (Index i = rawPtrArith.getCount() - 1; i >= 0; --i)
+        {
+            auto inst = rawPtrArith[i].inst;
+            if (!inst)
+                continue;
+            if (!inst->hasUses())
+            {
+                inst->removeAndDeallocate();
+                rawPtrArith[i].inst = nullptr;
+                removedAny = true;
+            }
+        }
+    }
+
+    // Lower any surviving (escaping) raw-pointer arithmetic so slot is preserved when pointers
+    // are passed to functions, stored to memory/locals, returned, phi'd, or compared.
+    for (auto& item : rawPtrArith)
+    {
+        auto inst = item.inst;
+        if (!inst || !inst->hasUses())
+            continue;
+
+        IRBuilder builder(inst);
+        builder.setInsertBefore(inst);
+        auto so = ctx.getPointerSlotAndOffset(builder, item.func, inst);
+        if (so.offset->getParent() == inst->getParent())
+        {
+            setInsertAfterOrdinaryInst(&builder, so.offset);
+        }
+        else if (so.baseAddr && so.baseAddr->getParent() == inst->getParent())
+        {
+            setInsertAfterOrdinaryInst(&builder, so.baseAddr);
+        }
+        else if (so.slot->getParent() == inst->getParent())
+        {
+            setInsertAfterOrdinaryInst(&builder, so.slot);
+        }
+        else
+        {
+            builder.setInsertBefore(inst);
+        }
+
+        auto newPtr = ctx.packPointerFromSlotAndOffset(builder, inst->getDataType(), so);
+        if (!is64Bit && as<IRBlock>(newPtr->getParent()))
+        {
+            ctx.slotOffsetCache.add(newPtr, so);
+        }
+        inst->replaceUsesWith(newPtr);
+        inst->removeAndDeallocate();
+    }
+
+    return hasRawPointerAccess;
+}
+
+bool lowerRawPointersForWGSL(
+    IRModule* module,
+    TargetProgram* targetProgram,
+    DiagnosticSink* sink)
+{
+    SLANG_UNUSED(sink);
+    if (!isWGPUTarget(targetProgram->getTargetReq()))
+        return false;
+
+    if (!targetProgram->getOptionSet().getBoolOption(CompilerOptionName::WGSLBdaResourceTable))
+        return false;
+
+    HashSet<IRFunc*> reachableFuncs;
+    List<IRFunc*> workList;
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (auto func = as<IRFunc>(inst))
+        {
+            if (func->findDecoration<IREntryPointDecoration>())
+            {
+                if (reachableFuncs.add(func))
+                    workList.add(func);
+            }
+        }
+    }
+    if (workList.getCount() == 0)
+    {
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (auto func = as<IRFunc>(inst))
+            {
+                if (reachableFuncs.add(func))
+                    workList.add(func);
+            }
+        }
+    }
+    while (workList.getCount() > 0)
+    {
+        auto func = workList.getLast();
+        workList.removeLast();
+        for (auto block : func->getBlocks())
+        {
+            for (auto child : block->getChildren())
+            {
+                if (auto call = as<IRCall>(child))
+                {
+                    if (auto callee = as<IRFunc>(call->getCallee()))
+                    {
+                        if (reachableFuncs.add(callee))
+                            workList.add(callee);
+                    }
+                }
+            }
+        }
+    }
+
+    return _lowerRawPointersForWGSLResourceTable(module, targetProgram, reachableFuncs);
+}
+
+static IRInst* _invertYOfWGSLVector(IRBuilder& builder, IRInst* originalVector)
+{
+    auto vectorType = as<IRVectorType>(originalVector->getDataType());
+    SLANG_ASSERT(vectorType);
+    auto elemType = vectorType->getElementType();
+    IRInst* one = builder.getFloatValue(elemType, 1.0);
+    IRInst* negOne = builder.getFloatValue(elemType, -1.0);
+    auto elemCountInst = as<IRIntLit>(vectorType->getElementCount());
+    int elemCount = elemCountInst ? (int)elemCountInst->getValue() : 4;
+    ShortList<IRInst*> elements;
+    for (int i = 0; i < elemCount; i++)
+    {
+        elements.add(i == 1 ? negOne : one);
+    }
+    auto scale = builder.emitMakeVector(
+        vectorType,
+        (UInt)elements.getCount(),
+        elements.getArrayView().getBuffer());
+    return builder.emitMul(vectorType, originalVector, scale);
+}
+
+static bool _isPositionSemantic(UnownedStringSlice name)
+{
+    return name.caseInsensitiveEquals(toSlice("position")) ||
+           name.caseInsensitiveEquals(toSlice("sv_position"));
+}
+
+static bool _isPositionKey(IRInst* key)
+{
+    if (auto sysValDecor = key->findDecoration<IRTargetSystemValueDecoration>())
+    {
+        if (_isPositionSemantic(sysValDecor->getSemantic()))
+            return true;
+    }
+    if (auto semDecor = key->findDecoration<IRSemanticDecoration>())
+    {
+        if (_isPositionSemantic(semDecor->getSemanticName()))
+            return true;
+    }
+    return false;
+}
+
+void invertYOfWGSLVertexPositionOutput(IRModule* module)
+{
+    for (auto globalInst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(globalInst);
+        if (!func)
+            continue;
+        auto entryPointDecor = func->findDecoration<IREntryPointDecoration>();
+        if (!entryPointDecor || entryPointDecor->getProfile().getStage() != Stage::Vertex)
+            continue;
+
+        IRBuilder builder(module);
+        if (as<IRVectorType>(func->getResultType()))
+        {
+            for (auto block : func->getBlocks())
+            {
+                if (auto ret = as<IRReturn>(block->getTerminator()))
+                {
+                    builder.setInsertBefore(ret);
+                    auto originalVal = ret->getVal();
+                    auto invertedVal = _invertYOfWGSLVector(builder, originalVal);
+                    builder.replaceOperand(ret->getOperands(), invertedVal);
+                }
+            }
+        }
+        else if (auto structType = as<IRStructType>(func->getResultType()))
+        {
+            Index positionFieldIndex = -1;
+            Index currentIndex = 0;
+            IRStructKey* positionKey = nullptr;
+            for (auto field : structType->getFields())
+            {
+                if (_isPositionKey(field->getKey()))
+                {
+                    positionFieldIndex = currentIndex;
+                    positionKey = field->getKey();
+                    break;
+                }
+                currentIndex++;
+            }
+            if (positionFieldIndex != -1)
+            {
+                for (auto block : func->getBlocks())
+                {
+                    for (auto inst : block->getChildren())
+                    {
+                        if (auto store = as<IRStore>(inst))
+                        {
+                            if (auto fieldAddr = as<IRFieldAddress>(store->getPtr()))
+                            {
+                                if (fieldAddr->getField() == positionKey)
+                                {
+                                    builder.setInsertBefore(store);
+                                    auto originalVal = store->getVal();
+                                    if (as<IRVectorType>(originalVal->getDataType()))
+                                    {
+                                        auto invertedVal = _invertYOfWGSLVector(builder, originalVal);
+                                        builder.replaceOperand(&store->val, invertedVal);
+                                    }
+                                }
+                            }
+                        }
+                        else if (inst->getOp() == kIROp_MakeStruct && inst->getDataType() == structType)
+                        {
+                            if ((UInt)positionFieldIndex < inst->getOperandCount())
+                            {
+                                auto posVal = inst->getOperand(positionFieldIndex);
+                                if (as<IRVectorType>(posVal->getDataType()))
+                                {
+                                    builder.setInsertBefore(inst);
+                                    auto invertedVal = _invertYOfWGSLVector(builder, posVal);
+                                    builder.replaceOperand(
+                                        inst->getOperands() + positionFieldIndex,
+                                        invertedVal);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace Slang

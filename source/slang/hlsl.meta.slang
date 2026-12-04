@@ -12234,7 +12234,7 @@ $}
 /// @category atomic Atomic functions
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal_wgsl)]
 void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T dest,  T value)
 {
     __atomic_$(atomicOp.internalCallSuffix)(dest, value);
@@ -12242,7 +12242,7 @@ void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T des
 
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal_wgsl)]
 void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T dest, T value, out T original_value)
 {
     original_value = __atomic_$(atomicOp.internalCallSuffix)(dest, value);
@@ -12250,7 +12250,7 @@ void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T des
 
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal_wgsl)]
 void Interlocked$(atomicOp.slangCallSuffix)(__ref uint dest, int value)
 {
     __atomic_$(atomicOp.internalCallSuffix)(dest, (uint)value);
@@ -12276,7 +12276,7 @@ $}
 /// On CUDA, this function maps to `atomicCAS`.
 /// @category atomic
 [ForceInline]
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal_wgsl)]
 void InterlockedCompareExchange<T:IAtomicable>(__ref T dest, T compare_value, T value, out T original_value)
 {
     original_value = __atomic_compare_exchange(dest, compare_value, value);
@@ -12325,7 +12325,7 @@ void InterlockedCompareExchangeFloatBitwise(__ref  float dest, float compare_val
 /// @category atomic
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal_wgsl)]
 void InterlockedCompareStore<T:IAtomicable>(__ref T dest,  T compare_value,  T value)
 {
     __target_switch
