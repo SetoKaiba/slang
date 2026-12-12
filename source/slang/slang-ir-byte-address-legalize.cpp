@@ -13,6 +13,7 @@
 #include "slang-ir-layout.h"
 #include "slang-ir-util.h"
 #include "slang-rich-diagnostics.h"
+#include "slang-target-program.h"
 
 namespace Slang
 {
@@ -31,6 +32,39 @@ struct ByteAddressBufferLegalizationContext
     TargetProgram* m_targetProgram = nullptr;
     TargetRequest* m_target = nullptr;
     ByteAddressBufferLegalizationOptions m_options;
+
+    bool isWGSLBdaResourceTableEnabled() const
+    {
+        if (m_targetProgram && isWGPUTarget(m_target))
+        {
+            return m_targetProgram->getOptionSet().getBoolOption(
+                CompilerOptionName::WGSLBdaResourceTable);
+        }
+        return false;
+    }
+
+    bool isWGSLResourceTableBuffer(IRInst* buffer) const
+    {
+        return isWGSLBdaResourceTableEnabled() && buffer && !as<IRGlobalParam>(buffer) &&
+               !as<IRGlobalVar>(buffer);
+    }
+
+    static bool isWGSLVectorizable32BitElement(IRType* elemType)
+    {
+        if (auto basic = as<IRBasicType>(elemType))
+        {
+            switch (basic->getBaseType())
+            {
+            case BaseType::Float:
+            case BaseType::Int:
+            case BaseType::UInt:
+                return true;
+            default:
+                return false;
+            }
+        }
+        return false;
+    }
 
     DiagnosticSink* m_sink = nullptr;
     // We will also use a central IR builder when generating new
@@ -443,6 +477,85 @@ struct ByteAddressBufferLegalizationContext
             // full value of the `struct` type.
             //
             List<IRInst*> fieldVals;
+            if (isWGSLResourceTableBuffer(buffer))
+            {
+                struct FieldInfo
+                {
+                    IRType* type;
+                    IRIntegerValue offset;
+                    bool isVec32;
+                };
+                List<FieldInfo> fields;
+                for (auto field : structType->getFields())
+                {
+                    IRIntegerValue fieldOffset = 0;
+                    SLANG_RETURN_NULL_ON_FAIL(getOffset(m_targetProgram, field, &fieldOffset));
+                    IRType* ft = field->getFieldType();
+                    fields.add({ft, fieldOffset, isWGSLVectorizable32BitElement(ft)});
+                }
+                auto u32Type = m_builder.getUIntType();
+                auto castFromU32 = [&](IRType* dstTy, IRInst* u32Val) -> IRInst*
+                {
+                    if (as<IRBasicType>(dstTy)->getBaseType() == BaseType::UInt)
+                        return u32Val;
+                    return m_builder.emitBitCast(dstTy, u32Val);
+                };
+                for (Index i = 0; i < fields.getCount();)
+                {
+                    if (i + 3 < fields.getCount() && fields[i].isVec32 && fields[i + 1].isVec32 &&
+                        fields[i + 2].isVec32 && fields[i + 3].isVec32 &&
+                        fields[i + 1].offset == fields[i].offset + 4 &&
+                        fields[i + 2].offset == fields[i].offset + 8 &&
+                        fields[i + 3].offset == fields[i].offset + 12)
+                    {
+                        auto vec4U32 = m_builder.getVectorType(u32Type, 4);
+                        auto raw4 = emitSimpleLoad(
+                            vec4U32,
+                            buffer,
+                            baseOffset,
+                            immediateOffset + fields[i].offset);
+                        if (!raw4)
+                            return nullptr;
+                        for (Index k = 0; k < 4; ++k)
+                        {
+                            auto lane = m_builder.emitElementExtract(raw4, (IRIntegerValue)k);
+                            fieldVals.add(castFromU32(fields[i + k].type, lane));
+                        }
+                        i += 4;
+                        continue;
+                    }
+                    if (i + 1 < fields.getCount() && fields[i].isVec32 && fields[i + 1].isVec32 &&
+                        fields[i + 1].offset == fields[i].offset + 4)
+                    {
+                        auto vec2U32 = m_builder.getVectorType(u32Type, 2);
+                        auto raw2 = emitSimpleLoad(
+                            vec2U32,
+                            buffer,
+                            baseOffset,
+                            immediateOffset + fields[i].offset);
+                        if (!raw2)
+                            return nullptr;
+                        for (Index k = 0; k < 2; ++k)
+                        {
+                            auto lane = m_builder.emitElementExtract(raw2, (IRIntegerValue)k);
+                            fieldVals.add(castFromU32(fields[i + k].type, lane));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    auto fieldVal = emitLegalLoad(
+                        fields[i].type,
+                        buffer,
+                        baseOffset,
+                        immediateOffset + fields[i].offset,
+                        alignment);
+                    if (!fieldVal)
+                        return nullptr;
+                    fieldVals.add(fieldVal);
+                    i += 1;
+                }
+                return m_builder.emitMakeStruct(type, fieldVals);
+            }
             for (auto field : structType->getFields())
             {
                 auto fieldType = field->getFieldType();
@@ -611,6 +724,43 @@ struct ByteAddressBufferLegalizationContext
             //
             if (auto elementCountInst = as<IRIntLit>(vecType->getElementCount()))
             {
+                auto count = elementCountInst->getValue();
+                if (isWGSLResourceTableBuffer(buffer) && (count == 2 || count == 4) &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto uintVecType = m_builder.getVectorType(
+                        m_builder.getUIntType(),
+                        vecType->getElementCount());
+                    auto rawVec = emitSimpleLoad(uintVecType, buffer, baseOffset, immediateOffset);
+                    if (!rawVec)
+                        return nullptr;
+                    if (as<IRBasicType>(vecType->getElementType())->getBaseType() == BaseType::UInt)
+                        return rawVec;
+                    return m_builder.emitBitCast(vecType, rawVec);
+                }
+                if (isWGSLResourceTableBuffer(buffer) && count == 3 &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto u32Type = m_builder.getUIntType();
+                    auto vec2U32 = m_builder.getVectorType(u32Type, 2);
+                    auto raw01 = emitSimpleLoad(vec2U32, buffer, baseOffset, immediateOffset);
+                    auto raw2 = emitSimpleLoad(u32Type, buffer, baseOffset, immediateOffset + 8);
+                    if (!raw01 || !raw2)
+                        return nullptr;
+                    IRInst* e0 = m_builder.emitElementExtract(raw01, (IRIntegerValue)0);
+                    IRInst* e1 = m_builder.emitElementExtract(raw01, (IRIntegerValue)1);
+                    IRInst* e2 = raw2;
+                    auto elemType = vecType->getElementType();
+                    if (as<IRBasicType>(elemType)->getBaseType() != BaseType::UInt)
+                    {
+                        e0 = m_builder.emitBitCast(elemType, e0);
+                        e1 = m_builder.emitBitCast(elemType, e1);
+                        e2 = m_builder.emitBitCast(elemType, e2);
+                    }
+                    IRInst* elems[] = {e0, e1, e2};
+                    return m_builder.emitMakeVector(vecType, 3, elems);
+                }
+
                 // Emit an aligned vector load operation when using a LoadAligned inst.
                 // Else, fallback to scalarizing the loads.
                 IRSizeAndAlignment elementLayout;
@@ -895,12 +1045,43 @@ struct ByteAddressBufferLegalizationContext
             }
         }
 
+        if (isWGSLResourceTableBuffer(buffer) && as<IRVectorType>(type))
+        {
+            IRInst* loadArgs[] = {buffer, offset};
+            return m_builder.emitIntrinsicInst(type, kIROp_ByteAddressBufferLoad, 2, loadArgs);
+        }
+
         if (m_options.lowerBasicTypeOps)
         {
             // Some platforms e.g. Metal does not allow loading basic types that are not 4-byte
             // sized. We need to lower such loads.
             IRSizeAndAlignment sizeAlignment;
             SLANG_RETURN_NULL_ON_FAIL(getNaturalSizeAndAlignment(m_target, type, &sizeAlignment));
+            if (isWGSLResourceTableBuffer(buffer) &&
+                (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType))
+            {
+                if (sizeAlignment.size == 8)
+                {
+                    auto vec2U32Type = m_builder.getVectorType(m_builder.getUIntType(), 2);
+                    IRInst* loadArgs[] = {buffer, offset};
+                    auto vec2Load = m_builder.emitIntrinsicInst(
+                        vec2U32Type,
+                        kIROp_ByteAddressBufferLoad,
+                        2,
+                        loadArgs);
+                    return m_builder.emitCastIntToPtr(type, vec2Load);
+                }
+                else if (sizeAlignment.size == 4)
+                {
+                    IRInst* loadArgs[] = {buffer, offset};
+                    auto u32Load = m_builder.emitIntrinsicInst(
+                        m_builder.getUIntType(),
+                        kIROp_ByteAddressBufferLoad,
+                        2,
+                        loadArgs);
+                    return m_builder.emitCastIntToPtr(type, u32Load);
+                }
+            }
             if (sizeAlignment.size == 8)
             {
                 // We need to load the value as two 4-byte values and then combine them.
@@ -929,6 +1110,10 @@ struct ByteAddressBufferLegalizationContext
                 // so we use proper cast operations instead of bit casts.
                 if (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType)
                 {
+                    if (isWGSLBdaResourceTableEnabled())
+                    {
+                        return m_builder.emitCastIntToPtr(type, loLoad);
+                    }
                     // Use proper cast operation instead of bit cast for pointers
                     return m_builder.emitCastIntToPtr(type, fullValue);
                 }
@@ -1060,7 +1245,8 @@ struct ByteAddressBufferLegalizationContext
         case kIROp_UIntPtrType:
         case kIROp_RawPointerType:
         case kIROp_PtrType:
-            if (isCPUTarget(m_target) && sizeof(void*) == 4)
+            if ((isCPUTarget(m_target) && sizeof(void*) == 4) ||
+                (isWGSLBdaResourceTableEnabled() && getPointerSize(m_target) == 4))
                 return BaseType::UInt;
             else
                 return BaseType::UInt64;
@@ -1433,6 +1619,96 @@ struct ByteAddressBufferLegalizationContext
 
         if (auto structType = as<IRStructType>(type))
         {
+            if (isWGSLResourceTableBuffer(buffer))
+            {
+                struct StoreFieldInfo
+                {
+                    IRStructField* field;
+                    IRType* type;
+                    IRIntegerValue offset;
+                    bool isVec32;
+                };
+                List<StoreFieldInfo> fields;
+                for (auto field : structType->getFields())
+                {
+                    IRIntegerValue fieldOffset = 0;
+                    SLANG_RETURN_ON_FAIL(getOffset(m_targetProgram, field, &fieldOffset));
+                    IRType* ft = field->getFieldType();
+                    fields.add({field, ft, fieldOffset, isWGSLVectorizable32BitElement(ft)});
+                }
+                auto u32Type = m_builder.getUIntType();
+                auto castToU32 = [&](IRType* srcTy, IRInst* val) -> IRInst*
+                {
+                    if (as<IRBasicType>(srcTy)->getBaseType() == BaseType::UInt)
+                        return val;
+                    return m_builder.emitBitCast(u32Type, val);
+                };
+                for (Index i = 0; i < fields.getCount();)
+                {
+                    if (i + 3 < fields.getCount() && fields[i].isVec32 && fields[i + 1].isVec32 &&
+                        fields[i + 2].isVec32 && fields[i + 3].isVec32 &&
+                        fields[i + 1].offset == fields[i].offset + 4 &&
+                        fields[i + 2].offset == fields[i].offset + 8 &&
+                        fields[i + 3].offset == fields[i].offset + 12)
+                    {
+                        IRInst* elems[4];
+                        for (Index k = 0; k < 4; ++k)
+                        {
+                            auto fv = m_builder.emitFieldExtract(
+                                fields[i + k].type,
+                                value,
+                                fields[i + k].field->getKey());
+                            elems[k] = castToU32(fields[i + k].type, fv);
+                        }
+                        auto vec4U32 = m_builder.getVectorType(u32Type, 4);
+                        auto packed = m_builder.emitMakeVector(vec4U32, 4, elems);
+                        SLANG_RETURN_ON_FAIL(emitSimpleStore(
+                            vec4U32,
+                            buffer,
+                            baseOffset,
+                            immediateOffset + fields[i].offset,
+                            packed));
+                        i += 4;
+                        continue;
+                    }
+                    if (i + 1 < fields.getCount() && fields[i].isVec32 && fields[i + 1].isVec32 &&
+                        fields[i + 1].offset == fields[i].offset + 4)
+                    {
+                        IRInst* elems[2];
+                        for (Index k = 0; k < 2; ++k)
+                        {
+                            auto fv = m_builder.emitFieldExtract(
+                                fields[i + k].type,
+                                value,
+                                fields[i + k].field->getKey());
+                            elems[k] = castToU32(fields[i + k].type, fv);
+                        }
+                        auto vec2U32 = m_builder.getVectorType(u32Type, 2);
+                        auto packed = m_builder.emitMakeVector(vec2U32, 2, elems);
+                        SLANG_RETURN_ON_FAIL(emitSimpleStore(
+                            vec2U32,
+                            buffer,
+                            baseOffset,
+                            immediateOffset + fields[i].offset,
+                            packed));
+                        i += 2;
+                        continue;
+                    }
+                    auto fieldVal = m_builder.emitFieldExtract(
+                        fields[i].type,
+                        value,
+                        fields[i].field->getKey());
+                    SLANG_RETURN_ON_FAIL(emitLegalStore(
+                        fields[i].type,
+                        buffer,
+                        baseOffset,
+                        immediateOffset + fields[i].offset,
+                        alignment,
+                        fieldVal));
+                    i += 1;
+                }
+                return SLANG_OK;
+            }
             // To store a structure, we store each of its fields at
             // the appropriate relative offset.
             //
@@ -1569,6 +1845,39 @@ struct ByteAddressBufferLegalizationContext
         {
             if (auto elementCountInst = as<IRIntLit>(vecType->getElementCount()))
             {
+                auto count = elementCountInst->getValue();
+                if (isWGSLResourceTableBuffer(buffer) && (count == 2 || count == 4) &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto uintVecType = m_builder.getVectorType(
+                        m_builder.getUIntType(),
+                        vecType->getElementCount());
+                    IRInst* rawVal = value;
+                    if (as<IRBasicType>(vecType->getElementType())->getBaseType() != BaseType::UInt)
+                        rawVal = m_builder.emitBitCast(uintVecType, value);
+                    return emitSimpleStore(uintVecType, buffer, baseOffset, immediateOffset, rawVal);
+                }
+                if (isWGSLResourceTableBuffer(buffer) && count == 3 &&
+                    isWGSLVectorizable32BitElement(vecType->getElementType()))
+                {
+                    auto u32Type = m_builder.getUIntType();
+                    auto vec2U32 = m_builder.getVectorType(u32Type, 2);
+                    IRInst* e0 = m_builder.emitElementExtract(value, (IRIntegerValue)0);
+                    IRInst* e1 = m_builder.emitElementExtract(value, (IRIntegerValue)1);
+                    IRInst* e2 = m_builder.emitElementExtract(value, (IRIntegerValue)2);
+                    if (as<IRBasicType>(vecType->getElementType())->getBaseType() != BaseType::UInt)
+                    {
+                        e0 = m_builder.emitBitCast(u32Type, e0);
+                        e1 = m_builder.emitBitCast(u32Type, e1);
+                        e2 = m_builder.emitBitCast(u32Type, e2);
+                    }
+                    IRInst* xy[] = {e0, e1};
+                    auto packed01 = m_builder.emitMakeVector(vec2U32, 2, xy);
+                    SLANG_RETURN_ON_FAIL(
+                        emitSimpleStore(vec2U32, buffer, baseOffset, immediateOffset, packed01));
+                    return emitSimpleStore(u32Type, buffer, baseOffset, immediateOffset + 8, e2);
+                }
+
                 // Emit an aligned vector store operation when using a StoreAligned inst.
                 // Else, fallback to scalarizing the stores.
 
@@ -1719,12 +2028,40 @@ struct ByteAddressBufferLegalizationContext
                 return SLANG_OK;
             }
         }
+        if (isWGSLResourceTableBuffer(buffer) && as<IRVectorType>(type))
+        {
+            m_builder.emitByteAddressBufferStore(buffer, offset, value);
+            return SLANG_OK;
+        }
+
         if (m_options.lowerBasicTypeOps)
         {
             // Some platforms e.g. Metal does not allow storing basic types that are not 4-byte
             // sized. We need to lower such stores.
             IRSizeAndAlignment sizeAlignment;
             SLANG_RETURN_ON_FAIL(getNaturalSizeAndAlignment(m_target, type, &sizeAlignment));
+            if (isWGSLResourceTableBuffer(buffer) &&
+                (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType))
+            {
+                if (sizeAlignment.size == 8)
+                {
+                    auto vec2U32Type = m_builder.getVectorType(m_builder.getUIntType(), 2);
+                    auto vec2Val =
+                        m_builder.emitIntrinsicInst(vec2U32Type, kIROp_CastPtrToInt, 1, &value);
+                    m_builder.emitByteAddressBufferStore(buffer, offset, vec2Val);
+                    return SLANG_OK;
+                }
+                else if (sizeAlignment.size == 4)
+                {
+                    auto u32Val = m_builder.emitIntrinsicInst(
+                        m_builder.getUIntType(),
+                        kIROp_CastPtrToInt,
+                        1,
+                        &value);
+                    m_builder.emitByteAddressBufferStore(buffer, offset, u32Val);
+                    return SLANG_OK;
+                }
+            }
             if (sizeAlignment.size == 8)
             {
                 // We need to store the value as two 4-byte values.
@@ -1735,6 +2072,17 @@ struct ByteAddressBufferLegalizationContext
                 IRInst* uint64Val;
                 if (type->getOp() == kIROp_PtrType || type->getOp() == kIROp_RawPointerType)
                 {
+                    if (isWGSLBdaResourceTableEnabled())
+                    {
+                        loVal = m_builder.emitCast(m_builder.getUIntType(), m_builder.emitCastPtrToInt(value));
+                        hiVal = m_builder.getIntValue(m_builder.getUIntType(), 0);
+                        auto loOffset = offset;
+                        auto hiOffset = emitOffsetAddIfNeeded(offset, 4);
+                        IRInst* alignment = m_builder.getIntValue(m_builder.getUIntType(), 0);
+                        m_builder.emitByteAddressBufferStore(buffer, loOffset, alignment, loVal);
+                        m_builder.emitByteAddressBufferStore(buffer, hiOffset, alignment, hiVal);
+                        return SLANG_OK;
+                    }
                     // Use proper cast operation instead of bit cast for pointers
                     uint64Val = m_builder.emitCastPtrToInt(value);
                 }

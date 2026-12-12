@@ -933,6 +933,10 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Reciprocates (multiplicatively inverts) SV_Position.w after reading from stage input. "
          "For use in fragment shaders only."},
+        {OptionKind::WGSLBdaResourceTable,
+         "-fwgsl-bda-resource-table",
+         nullptr,
+         "Lowers WebGPU BDA raw pointers onto chromium_experimental_resource_table storage_buffer handles."},
         {OptionKind::VulkanUseEntryPointName,
          "-fvk-use-entrypoint-name",
          nullptr,
@@ -3322,6 +3326,15 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
                     OptionKind::VulkanBindGlobals,
                     (int)binding,
                     (int)bindingSet);
+                break;
+            }
+        case OptionKind::WGSLBdaResourceTable:
+            {
+                linkage->m_optionSet.set(OptionKind::WGSLBdaResourceTable, true);
+                if (auto target = getCurrentTarget())
+                {
+                    target->optionSet.set(OptionKind::WGSLBdaResourceTable, true);
+                }
                 break;
             }
         case OptionKind::TraceCoverageBinding:

@@ -1470,6 +1470,22 @@ struct Ptr<
     __intrinsic_op($(kIROp_CastIntToPtr))
     __init(int64_t val);
 
+    [ForceInline]
+    __init(uint val)
+    {
+        this = Ptr<T, access, addrSpace, L>(uint64_t(val));
+    }
+
+    [ForceInline]
+    __init(int val)
+    {
+        this = Ptr<T, access, addrSpace, L>(int64_t(val));
+    }
+
+    [require(wgsl)]
+    __intrinsic_op($(kIROp_CastIntToPtr))
+    __init(vector<uint, 2> val);
+
     /// Subscript a pointer to get a reference to a value.
     ///
     /// The pointer must reference a memory location where
@@ -3019,7 +3035,7 @@ __prefix Ref<T, access, addrSpace> operator*(Ptr<T, access, addrSpace, L> value)
 __generic<T>
 __intrinsic_op(0)
 [KnownBuiltin( $((int)KnownBuiltinDeclName::OperatorAddressOf))]
-[require(cpp_cuda_spirv_llvm)]
+[require(address_of_targets)]
 __prefix Ptr<T, Access::ReadWrite, AddressSpace::Device> operator&(__ref T value);
 
 __generic<$(ptrTypeParameterList), TInt : __BuiltinIntegerType>
