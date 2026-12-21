@@ -53,6 +53,7 @@ public:
     virtual void emitParamTypeImpl(IRType* type, const String& name) SLANG_OVERRIDE;
     virtual void _emitType(IRType* type, DeclaratorInfo* declarator) SLANG_OVERRIDE;
     virtual void emitFrontMatterImpl(TargetRequest* targetReq) SLANG_OVERRIDE;
+    virtual void emitPreModuleImpl() SLANG_OVERRIDE;
     virtual void emitSemanticsPrefixImpl(IRInst* inst) SLANG_OVERRIDE;
     virtual void emitStructFieldAttributes(
         IRStructType* structType,
@@ -95,6 +96,7 @@ private:
     void _requireExtension(const UnownedStringSlice& name);
 
     bool m_f16ExtensionEnabled = false;
+    bool m_emittingResourceTableStorageBufferDecl = false;
 
     // Set when a push-constant buffer is emitted as `var<immediate>`.
     bool m_requiresImmediateAddressSpace = false;

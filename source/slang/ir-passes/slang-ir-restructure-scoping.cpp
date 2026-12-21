@@ -237,6 +237,12 @@ static void fixValueScopingForInst(
     //
     SimpleRegion* insertRegion = defRegion;
     IRVar* tmp = nullptr;
+    const bool isNonStorableStorageBufferHandle =
+        def->getOp() == kIROp_Call && def->getDataType() &&
+        (def->getDataType()->getOp() == kIROp_HLSLByteAddressBufferType ||
+         def->getDataType()->getOp() == kIROp_HLSLRWByteAddressBufferType);
+    Dictionary<IRBlock*, IRInst*> rematerializedHandlePerBlock;
+    bool rematerializedAnyHandle = false;
 
     // If we end up needing to insert code we'll need an IR builder,
     // so we will go ahead and create one now.
@@ -337,6 +343,30 @@ static void fixValueScopingForInst(
             IRCloneEnv cloneEnv;
             u->set(cloneInst(&cloneEnv, &builder, def));
             isInstCopiedToUses = true;
+            continue;
+        }
+
+        // Non-storable resource-table storage_buffer handles cannot be spilled into a `var`.
+        // Re-materialize the handle call once per bad-use block and let the u32 slot spill instead.
+        if (isNonStorableStorageBufferHandle)
+        {
+            IRBlock* useBlock = useRegion->block;
+            IRInst* remat = nullptr;
+            if (!rematerializedHandlePerBlock.tryGetValue(useBlock, remat))
+            {
+                builder.setInsertBefore(useBlock->getFirstOrdinaryInst());
+                List<IRInst*> args;
+                for (UInt a = 1; a < def->getOperandCount(); ++a)
+                    args.add(def->getOperand(a));
+                remat = builder.emitCallInst(
+                    def->getDataType(),
+                    def->getOperand(0),
+                    (UInt)args.getCount(),
+                    args.getBuffer());
+                rematerializedHandlePerBlock.add(useBlock, remat);
+                rematerializedAnyHandle = true;
+            }
+            u->set(remat);
             continue;
         }
 
@@ -477,6 +507,21 @@ static void fixValueScopingForInst(
             auto operand = def->getOperand(i);
             if (auto operandRegion = getFirstRegionForInst(regionTree, operand))
                 fixValueScopingForInst(operand, operandRegion, regionTree, shouldFoldInst);
+        }
+    }
+
+    if (rematerializedAnyHandle)
+    {
+        for (UInt a = 1; a < def->getOperandCount(); ++a)
+        {
+            IRInst* arg = def->getOperand(a);
+            if (auto argBlock = as<IRBlock>(arg->getParent()))
+            {
+                if (auto argRegion = getFirstRegionForBlock(regionTree, argBlock))
+                {
+                    fixValueScopingForInst(arg, argRegion, regionTree, shouldFoldInst);
+                }
+            }
         }
     }
 }

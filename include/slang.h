@@ -1376,6 +1376,8 @@ typedef uint32_t SlangSizeT;
         // host code, such as a function with the `CudaHost` attribute, fails with this option.
         ValidateWithDownstreamCompiler = 165,
 
+        WGSLBdaResourceTable = 166, // intValue0: bool
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,
